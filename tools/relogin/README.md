@@ -47,6 +47,7 @@ node tools/relogin/frontend/tests/ui-smoke.cjs
 | `LOGIN_MAIL_API_TOKEN` | 取码 GET 请求可选 Bearer 口令 |
 | `LOGIN_MAIL_RESOLVE_URL` | Workbench 重登签发接口完整 URL；为空时保留 JSON 文件模式 |
 | `LOGIN_MAIL_RESOLVE_TOKEN` | 仅供签发 POST 使用的专用密钥，与注册密钥分开 |
+| `LOGIN_MAIL_POOL_DB` | 注册库路径：邮箱挑战时按 email 查 `email_pool`（自定义清单来源，见下） |
 | `LOGIN_OTP_MAX_WAIT` / `LOGIN_OTP_POLL_INTERVAL` | 邮箱取码最长等待/轮询秒数，默认 `180` / `3` |
 | `LOGIN_ADMIN_TOKEN_FILE` | 独立管理口令文件，不存在时随机生成 |
 | `LOGIN_LOG` | `error/warn/info/debug/trace`；只记录本工具阶段摘要 |
@@ -71,6 +72,28 @@ LOGIN_MAIL_RESOLVE_TOKEN=<与Workbench重登接口密钥一致>
 随后读取链接记录基线，执行现有登录 resend，并轮询同一链接。每轮挑战只签发一次，下次重登重新签发。API 模式不读取 JSON，也不把 `LOGIN_MAIL_RESOLVE_TOKEN` 或旧 `LOGIN_MAIL_API_TOKEN` 发送给取码 GET；邮箱始终直连。没有邮箱挑战时不访问这些接口，也不要求密钥存在。
 
 Workbench 按已有账号/标签范围查找邮箱，签发不会消耗新库存、改变邮箱状态或轮换原链接。URL 已配置时若密钥缺失、邮箱不可用或接口失败，当前任务提示失败，保留旧账号凭据，不回退文件。用户无需维护逐账号映射；未入库或范围外邮箱需在 Workbench 处理基础数据。
+
+## 自定义清单来源（email_pool）
+
+注册主程序用 `REG_MAIL_LIST_FILE`（每行 `email----code_url` 的自定义清单）注册的号不在 Workbench 范围内，其取码地址落在注册库 `email_pool` 表（`source='custom_list'`，注册成功 `status='used'`）。在重登私有配置里加：
+
+```dotenv
+LOGIN_MAIL_POOL_DB=/var/lib/sentinel-rs/sentinel-rs.db
+```
+
+邮箱挑战时的解析顺序：
+
+1. 配置了 `LOGIN_MAIL_RESOLVE_URL`：先走 Workbench 签发（mail_api 来源的号，行为不变）；
+   若签发接口明确返回 404（邮箱不在范围）且配置了 `LOGIN_MAIL_POOL_DB`，自动按 email
+   查 `email_pool`（自定义清单来源的号）。其余签发错误（401/429/503/网络失败）照旧
+   直接报错，不回退。
+2. 未配置签发接口但配置了 `LOGIN_MAIL_POOL_DB`：直接查 `email_pool`（只读连接，
+   不读 JSON 文件）。
+3. 两者皆无：回落到原 JSON 文件映射模式（行为不变）。
+
+匹配语义：按邮箱精确匹配，只认 `status='used'`（注册成功）的行；每次挑战只读实时
+重读，注册新成功一个号无需任何手动同步即可重登。取码 GET 仍由读取器直连（`no_proxy`），
+不携带任何 Bearer 密钥；没有邮箱挑战时不触碰上述任何接口与文件。
 
 ## 原文件映射模式
 

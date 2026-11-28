@@ -34,6 +34,7 @@ pub mod auth;
 pub mod authorize;
 pub mod email;
 pub mod http;
+pub mod mail_list;
 pub mod otp;
 pub mod sentinel;
 pub mod store;
@@ -84,6 +85,11 @@ pub const DEFAULT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
 pub struct RegisterConfig {
     pub proxy: Option<String>,
     pub email_api: Option<email::EmailApiConfig>,
+    /// 自定义邮箱清单路径（`REG_MAIL_LIST_FILE`，每行 `email----code_url`）。
+    /// 与 `email_api` **互斥**：设了清单就只从清单领邮箱，不走 mail_api。
+    pub mail_list: Option<PathBuf>,
+    /// `REG_MAIL_ALLOW_INSECURE=1`（清单模式解析 code_url 时同样适用：仅放行回环 http）。
+    pub mail_allow_insecure: bool,
     pub enable_2fa: bool,
     pub count: usize,
     pub db_path: PathBuf,
@@ -104,6 +110,8 @@ impl Default for RegisterConfig {
         Self {
             proxy: None,
             email_api: None,
+            mail_list: None,
+            mail_allow_insecure: false,
             enable_2fa: false,
             count: 1,
             db_path: PathBuf::from("data/sentinel-rs.db"),
@@ -162,6 +170,16 @@ impl RegisterConfig {
 
         let email_api = email::EmailApiConfig::from_lookup(&lookup)?;
 
+        // 自定义邮箱清单（与 mail_api 互斥：配置矛盾启动即报）。
+        let mail_list = get("REG_MAIL_LIST_FILE").map(PathBuf::from);
+        if mail_list.is_some() && email_api.is_some() {
+            bail!(
+                "REG_MAIL_LIST_FILE 与 REG_MAIL_API_BASE_URL 互斥：\
+                 只能配置一个邮箱来源"
+            );
+        }
+        let mail_allow_insecure = email::allow_insecure_from_lookup(&lookup);
+
         let dry_run = match get("SENTINEL_LIVE_REGISTER") {
             Some(v) => !matches!(v.to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
             None => true,
@@ -170,6 +188,8 @@ impl RegisterConfig {
         Ok(Self {
             proxy,
             email_api,
+            mail_list,
+            mail_allow_insecure,
             enable_2fa: matches!(
                 get("SENTINEL_ENABLE_2FA")
                     .unwrap_or_default()
@@ -266,12 +286,21 @@ impl RegisterConfig {
         if self.dry_run {
             return Ok(());
         }
-        if self.email_api.is_none() {
-            bail!(
-                "缺少邮箱 API 配置：请设置 REG_MAIL_API_BASE_URL（必填，https://），\
-                 需要鉴权时再设 REG_MAIL_API_TOKEN；本地自建 / mock 服务另需 \
-                 REG_MAIL_ALLOW_INSECURE=1"
-            );
+        match (&self.mail_list, &self.email_api) {
+            (Some(list), None) => {
+                // 启动即解析全清单：坏行在这里就报，不等到领取时才发现。
+                mail_list::load_file(list, self.mail_allow_insecure)?;
+            }
+            (Some(_), Some(_)) => {
+                bail!("REG_MAIL_LIST_FILE 与 REG_MAIL_API_BASE_URL 互斥：只能配置一个邮箱来源")
+            }
+            (None, Some(_)) => {}
+            (None, None) => bail!(
+                "缺少邮箱来源配置：设 REG_MAIL_LIST_FILE（自定义清单，每行 \
+                 email----code_url）或 REG_MAIL_API_BASE_URL（邮箱取码 API，\
+                 必填 https://，需要鉴权时再设 REG_MAIL_API_TOKEN；本地自建 / \
+                 mock 服务另需 REG_MAIL_ALLOW_INSECURE=1）"
+            ),
         }
         Ok(())
     }
@@ -479,17 +508,16 @@ pub async fn preflight_authorize(cfg: &RegisterConfig) -> Result<Vec<String>> {
 }
 
 /// 真实链路（沙箱内不会执行；`SENTINEL_LIVE_REGISTER=1` 才会进入）。
+///
+/// 邮箱来源二选一（`REG_MAIL_LIST_FILE` 与 `REG_MAIL_API_BASE_URL` 互斥）：
+/// * 自定义清单：从 `email_pool` 原子领取（available → in_use），结果按
+///   成功/失败回写 used / failed（均不回收）。
+/// * mail_api：`POST /mailboxes` 动态领取（原行为，不变）。
 async fn live_register(
     cfg: &RegisterConfig,
     sentinel: &dyn SentinelTokenSource,
 ) -> Result<RegistrationOutcome> {
-    use auth::Intent;
-
     cfg.require_live_prerequisites()?;
-    let email_api = cfg
-        .email_api
-        .as_ref()
-        .context("缺少邮箱 API 配置（REG_MAIL_API_BASE_URL）")?;
 
     let http = http::Client::build_with_emulation(
         &cfg.user_agent,
@@ -498,7 +526,6 @@ async fn live_register(
         cfg.emulation_profile(),
     )?;
     let mail_http = cfg.build_mail_http_client().context("初始化邮箱 API 直连客户端失败")?;
-    let mail = email::MailApiClient::new(&mail_http, email_api.clone());
 
     // 0) warmup：GET chatgpt.com/api/auth/csrf —— 种 oai-did。
     //    Python run_register 的第一件事，且必须在领邮箱之前拦掉：没有 oai-did 的会话
@@ -507,11 +534,58 @@ async fn live_register(
     let probe = cfg.auth_builder("");
     let warm = authorize::warmup(&http, &probe).await?;
 
-    // 1) 建/领邮箱
-    let mailbox = mail
-        .create_mailbox(None, None)
-        .await
-        .context("创建邮箱失败")?;
+    // 1) 建/领邮箱（来源二选一；清单模式与 mail_api 互斥，prerequisites 已校验）
+    let (mailbox, claimed_from_list) = match cfg.mail_list.as_ref() {
+        Some(list) => {
+            let entry = mail_list::claim_entry(&cfg.db_path, list, cfg.mail_allow_insecure)
+                .context("从自定义邮箱清单领取失败")?;
+            info!("[email] 清单领取邮箱: {}", entry.email);
+            (
+                email::Mailbox {
+                    email: entry.email,
+                    code_url: entry.code_url,
+                    expires_at: None,
+                },
+                true,
+            )
+        }
+        None => {
+            let email_api = cfg
+                .email_api
+                .as_ref()
+                .context("缺少邮箱 API 配置（REG_MAIL_API_BASE_URL）")?;
+            let mail = email::MailApiClient::new(&mail_http, email_api.clone());
+            (
+                mail.create_mailbox(None, None)
+                    .await
+                    .context("创建邮箱失败")?,
+                false,
+            )
+        }
+    };
+
+    let result = register_with_mailbox(cfg, sentinel, &http, &mail_http, &mailbox, &warm).await;
+    if claimed_from_list {
+        let status = if result.is_ok() { "used" } else { "failed" };
+        if let Err(err) = mail_list::mark_result(&cfg.db_path, &mailbox.email, status) {
+            warn!("[email] 回写清单状态失败: {err:#}");
+        }
+    }
+    result
+}
+
+/// 用给定邮箱执行注册主体（原 live_register 步骤 2-10；邮箱由调用方提供：
+/// mail_api 动态领取或自定义清单静态映射，之后全部环节共用本函数，零改动）。
+async fn register_with_mailbox(
+    cfg: &RegisterConfig,
+    sentinel: &dyn SentinelTokenSource,
+    http: &http::Client,
+    mail_http: &http::Client,
+    mailbox: &email::Mailbox,
+    warm: &authorize::Warmup,
+) -> Result<RegistrationOutcome> {
+    use auth::Intent;
+
     let mut identity = RegisterIdentity::new(mailbox.email.clone());
     // oai-did 必须用 warmup 种下的那个（Python `_resolve_device_id`：cookie 优先，
     // 凭空 uuid4 服务端不认这个会话 —— 那正是 409 invalid_state 的上游根因）
@@ -628,15 +702,15 @@ async fn live_register(
     }
     info!("[6/10] OTP 已发送");
 
-    // 6) 取码
-    let code = mail
-        .poll_otp(
-            &mailbox.code_url,
-            cfg.otp_max_wait_secs,
-            cfg.otp_poll_interval_secs,
-        )
-        .await
-        .context("等待邮箱验证码失败")?;
+    // 6) 取码（mail_api 与清单模式共用同一轮询：都走 mail_http 直连客户端）
+    let code = email::poll_code(
+        mail_http,
+        &mailbox.code_url,
+        cfg.otp_max_wait_secs,
+        cfg.otp_poll_interval_secs,
+    )
+    .await
+    .context("等待邮箱验证码失败")?;
     info!("已取得邮箱验证码");
 
     // 8) 验证 OTP（该 flow 服务端要求 SO token）
@@ -1042,9 +1116,21 @@ pub fn build_plan_steps(cfg: &RegisterConfig, identity: &RegisterIdentity) -> Ve
 
     let mut steps: Vec<PlanStep> = Vec::new();
 
-    // 邮箱：有配置就用真实端点，没有就写占位，方便看清楚缺哪一段。
-    match &cfg.email_api {
-        Some(api) => {
+    // 邮箱：清单模式 / mail_api 模式 / 未配置占位，方便看清楚用哪一段。
+    match (&cfg.mail_list, &cfg.email_api) {
+        (Some(list), _) => {
+            steps.push(PlanStep::Local {
+                label: "email.claim_custom_list",
+                detail: format!(
+                    "从 {} 领取一个未用邮箱（email_pool: available→in_use；成功 used / 失败 failed，耗尽即停）",
+                    list.display()
+                ),
+            });
+            steps.push(PlanStep::Http(email::inbox_spec_for(
+                "<清单中该邮箱的 code_url>",
+            )));
+        }
+        (None, Some(api)) => {
             let mail = email::MailApiClient::new_offline(api.clone());
             steps.push(PlanStep::Http(mail.health_spec()));
             steps.push(PlanStep::Http(mail.create_mailbox_spec(None, None)));
@@ -1052,10 +1138,10 @@ pub fn build_plan_steps(cfg: &RegisterConfig, identity: &RegisterIdentity) -> Ve
                 mail.inbox_spec("<code_url from create_mailbox response>"),
             ));
         }
-        None => {
+        (None, None) => {
             steps.push(PlanStep::Http(http::RequestSpec::get(
                 "email.health",
-                "<未配置邮箱 API：设置 REG_MAIL_API_BASE_URL>/health",
+                "<未配置邮箱来源：设 REG_MAIL_LIST_FILE 或 REG_MAIL_API_BASE_URL>/health",
             )));
             steps.push(PlanStep::Http(http::RequestSpec::post_json(
                 "email.create_mailbox",

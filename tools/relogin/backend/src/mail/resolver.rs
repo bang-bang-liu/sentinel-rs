@@ -10,6 +10,22 @@ struct ResolvedMailbox {
     expires_at: String,
 }
 
+/// 签发接口明确说"该邮箱没有可用的自动取码地址"（HTTP 404）。
+///
+/// 其他错误（401 密钥无效 / 429 频率 / 503 未就绪 / 网络失败）是基础设施故障，
+/// 一律直接报错不回退；只有这个 404 表示"邮箱不在 Workbench 管理范围"，
+/// 上层可以用 `downcast_ref::<MailboxNotFound>()` 识别并尝试 `email_pool`。
+#[derive(Debug)]
+pub struct MailboxNotFound;
+
+impl std::fmt::Display for MailboxNotFound {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "该邮箱没有可用的自动取码地址（HTTP 404）")
+    }
+}
+
+impl std::error::Error for MailboxNotFound {}
+
 /// 仅在邮箱挑战时解析配置，允许 HTTPS 或本机 HTTP 联调。
 fn parse_url(raw: &str) -> Result<Url> {
     let url = Url::parse(raw).map_err(|_| anyhow::anyhow!("重登邮箱接口 URL 格式无效"))?;
@@ -52,8 +68,9 @@ pub async fn resolve(
         .map_err(|_| anyhow::anyhow!("自动获取取码地址请求失败"))?;
     if response.status().as_u16() != 201 {
         let reason = match response.status().as_u16() {
+            // 404 = 邮箱不在签发范围：结构化错误，供上层回退 email_pool（若配置）。
+            404 => return Err(MailboxNotFound.into()),
             401 => "重登邮箱接口密钥无效",
-            404 => "该邮箱没有可用的自动取码地址",
             429 => "重登邮箱接口请求过于频繁",
             503 => "重登邮箱接口未就绪",
             _ => "自动获取取码地址失败",

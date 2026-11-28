@@ -6,7 +6,7 @@
 //!
 //! 时间统一存 unix 秒（`TEXT` 列里放十进制数字），避免引入 chrono。
 
-use anyhow::{Context, Result};
+use anyhow::{bail, Context, Result};
 use rusqlite::{params, Connection, OptionalExtension};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -119,6 +119,89 @@ impl Store {
                 params![SCHEMA_VERSION.to_string()],
             )
             .context("写入 schema_version 失败")?;
+        Ok(())
+    }
+
+    /// 某来源某状态的邮箱行数（清单模式剩余量展示用）。
+    pub fn mail_pool_count(&self, source: &str, status: &str) -> Result<i64> {
+        self.conn
+            .query_row(
+                "SELECT count(*) FROM email_pool WHERE source = ?1 AND status = ?2",
+                params![source, status],
+                |r| r.get(0),
+            )
+            .context("统计 email_pool 失败")
+    }
+
+    /// 把自定义清单导入 email_pool（幂等）：email 唯一，**已存在的行不碰**
+    /// （保进度、保状态），新行 `status='available'`。返回 (新插入数, 清单总数)。
+    pub fn upsert_mail_pool(
+        &self,
+        entries: &[super::mail_list::MailListEntry],
+        source: &str,
+    ) -> Result<(usize, usize)> {
+        let mut inserted = 0usize;
+        for entry in entries {
+            let now = now_ts().to_string();
+            let n = self.conn.execute(
+                "INSERT INTO email_pool(email, code_url, source, status, created_at, updated_at)
+                 VALUES(?1, ?2, ?3, 'available', ?4, ?4)
+                 ON CONFLICT(email) DO NOTHING",
+                params![entry.email, entry.code_url, source, now],
+            )?;
+            inserted += n;
+        }
+        Ok((inserted, entries.len()))
+    }
+
+    /// 原子领取一条 `available` 邮箱（乐观锁流转 `available → in_use`）。
+    ///
+    /// SELECT + 带状态条件的 UPDATE（检查 changes==1）：并发注册（多连接同时
+    /// 领取）被抢走的行会 UPDATE 0 行，自动重试下一条，不会重复分同一邮箱。
+    /// 清单耗尽时报错停止（不回退 mail_api）。
+    pub fn claim_mail_pool(&self, source: &str) -> Result<(String, String)> {
+        for _ in 0..128 {
+            let row: Option<(i64, String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT id, email, code_url FROM email_pool
+                     WHERE source = ?1 AND status = 'available'
+                     ORDER BY id LIMIT 1",
+                    params![source],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                )
+                .optional()?;
+            let (id, mail_entry_email, code_url) = match row {
+                Some(v) => v,
+                None => bail!(
+                    "自定义邮箱清单已耗尽（source={source} 没有可领取的 available 邮箱），\
+                     停止注册；补充清单后重跑"
+                ),
+            };
+            let n = self.conn.execute(
+                "UPDATE email_pool SET status = 'in_use', updated_at = ?2
+                 WHERE id = ?1 AND status = 'available'",
+                params![id, now_ts().to_string()],
+            )?;
+            if n == 1 {
+                return Ok((mail_entry_email, code_url));
+            }
+            // 被并发连接抢走了，重试下一条。
+        }
+        bail!("领取邮箱重试过多（并发争抢激烈），请重试")
+    }
+
+    /// 回写领取结果状态：成功 `"used"` / 失败 `"failed"`（均不回收）。
+    /// 只从 `in_use` 流转，重复调用幂等；行不在 in_use 时保持原状。
+    pub fn mark_mail_pool(&self, email: &str, status: &str) -> Result<()> {
+        if !matches!(status, "used" | "failed") {
+            bail!("email_pool 结果状态只允许 used / failed（当前 {status:?}）");
+        }
+        self.conn.execute(
+            "UPDATE email_pool SET status = ?2, updated_at = ?3
+             WHERE email = ?1 AND status = 'in_use'",
+            params![email, status, now_ts().to_string()],
+        )?;
         Ok(())
     }
 

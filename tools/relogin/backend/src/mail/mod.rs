@@ -1,4 +1,5 @@
 pub mod mapping;
+pub mod pool;
 pub mod reader;
 pub mod resolver;
 

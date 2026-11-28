@@ -1,4 +1,4 @@
-use super::{mapping, resolver, Mailbox};
+use super::{mapping, pool, resolver, Mailbox};
 use crate::{config::Config, BoxFuture};
 use anyhow::{bail, Result};
 use sentinel_rs::flow::otp;
@@ -15,6 +15,9 @@ pub struct FileMailbox {
     token: Option<String>,
     resolve_url: Option<String>,
     resolve_token: Option<String>,
+    /// 注册库路径（`LOGIN_MAIL_POOL_DB`）：API 404（邮箱不在签发范围）时
+    /// 按邮箱查 `email_pool`（自定义清单来源）；未配置 API 时直接作为首选。
+    pool_db: Option<PathBuf>,
     client: wreq::Client,
     max_wait: Duration,
     interval: Duration,
@@ -27,6 +30,7 @@ impl FileMailbox {
             token: config.mail_api_token.clone(),
             resolve_url: config.mail_resolve_url.clone(),
             resolve_token: config.mail_resolve_token.clone(),
+            pool_db: config.mail_pool_db.clone(),
             client: wreq::Client::builder()
                 .user_agent(concat!("sentinel-relogin/", env!("CARGO_PKG_VERSION")))
                 .no_proxy()
@@ -64,12 +68,40 @@ impl FileMailbox {
 impl Mailbox for FileMailbox {
     fn prepare<'a>(&'a self, email: &'a str) -> BoxFuture<'a, Result<MailTicket>> {
         Box::pin(async move {
+            // 取码地址解析（三选一，按配置自动落位）：
+            // * API 模式（LOGIN_MAIL_RESOLVE_URL）：Workbench 签发，mail_api 来源的号。
+            //   仅当 API 明确 404（邮箱不在签发范围）且配置了注册库时，回退 email_pool
+            //   ——自定义清单来源的号 Workbench 覆盖不到，但同库 email_pool 里有。
+            //   其余 API 错误（401/429/503/网络失败）照旧直接报错，不回退。
+            // * pool 模式（LOGIN_MAIL_POOL_DB，无 API）：直接查 email_pool。
+            // * JSON 文件模式（LOGIN_MAIL_MAP_FILE，两者皆无）：原静态映射行为不变。
             let url = match &self.resolve_url {
                 Some(endpoint) => {
-                    resolver::resolve(&self.client, endpoint, self.resolve_token.as_deref(), email)
-                        .await?
+                    match resolver::resolve(
+                        &self.client,
+                        endpoint,
+                        self.resolve_token.as_deref(),
+                        email,
+                    )
+                    .await
+                    {
+                        Ok(url) => url,
+                        Err(err) => {
+                            if err.downcast_ref::<resolver::MailboxNotFound>().is_some() {
+                                match &self.pool_db {
+                                    Some(db) => pool::resolve(db, email)?,
+                                    None => return Err(err),
+                                }
+                            } else {
+                                return Err(err);
+                            }
+                        }
+                    }
                 }
-                None => mapping::resolve(&self.map_file, email)?,
+                None => match &self.pool_db {
+                    Some(db) => pool::resolve(db, email)?,
+                    None => mapping::resolve(&self.map_file, email)?,
+                },
             };
             let body = self.fetch(&url).await?;
             Ok(MailTicket {

@@ -289,6 +289,10 @@ fn cmd_register(argv: &[String]) -> Result<()> {
                 flow::http::normalize_proxy_url(&raw)?;
                 cfg.proxy = Some(raw);
             }
+            "--mail-list" => {
+                let raw = iter.next().context("--mail-list 需要一个清单文件路径")?.to_string();
+                cfg.mail_list = Some(std::path::PathBuf::from(raw));
+            }
             "--2fa" => cfg.enable_2fa = true,
             "--concurrency" | "-c" => {
                 let raw = iter.next().context("--concurrency 需要一个数字")?;
@@ -328,11 +332,21 @@ fn cmd_register(argv: &[String]) -> Result<()> {
     println!("  数量      : {}", cfg.count);
     println!("  代理      : {}", flow::http::proxy_for_log(cfg.proxy.as_deref()));
     println!(
-        "  邮箱 API  : {}",
-        cfg.email_api
-            .as_ref()
-            .map(|api| api.base_url.as_str())
-            .unwrap_or("<未配置：REG_MAIL_API_BASE_URL>")
+        "  邮箱来源  : {}",
+        match (&cfg.mail_list, &cfg.email_api) {
+            (Some(list), _) => {
+                let remaining = if cfg.db_path.exists() {
+                    flow::mail_list::remaining(&cfg.db_path)
+                        .map(|n| format!("，剩余 {n} 个可领取"))
+                        .unwrap_or_default()
+                } else {
+                    String::new()
+                };
+                format!("自定义清单 {}{remaining}", list.display())
+            }
+            (None, Some(api)) => format!("mail_api {}", api.base_url),
+            (None, None) => "<未配置：REG_MAIL_LIST_FILE 或 REG_MAIL_API_BASE_URL>".to_string(),
+        }
     );
     println!("  邮箱连接  : 直连（不使用注册代理或系统代理）");
     println!("  2FA       : {}", if cfg.enable_2fa { "enroll+activate" } else { "关闭" });
@@ -507,14 +521,18 @@ register 选项:
   -n, --count <N> 注册数量（默认取 SENTINEL_COUNT，缺省 1）
   --db <PATH>     SQLite 路径（默认 data/sentinel-rs.db）
   --proxy <URL>   代理，支持 host:port 或 http://user:pass@host:port
+  --mail-list <PATH>  自定义邮箱清单（每行 email----code_url），与邮箱 API 互斥
   --2fa           注册后 enroll+activate TOTP
   --dry-run       只构造请求计划（默认行为）
   --preflight     只验证 authorize 会话（warmup → signin → authorize init），
                   不领邮箱、不注册、不发码；用来确认 live 链路状态是否正常
-  --live          真实联网注册（危险：会真的建号，需自备邮箱 API 与 sentinel token 源）
+  --live          真实联网注册（危险：会真的建号，需自备邮箱来源与 sentinel token 源）
 
 环境变量（.env 亦可）:
   SENTINEL_PROXY / HTTPS_PROXY / ALL_PROXY   代理
+  REG_MAIL_LIST_FILE                          自定义邮箱清单（每行 email----code_url，
+                                              与 REG_MAIL_API_BASE_URL 互斥；领取幂等导入
+                                              email_pool，成功 used / 失败 failed，耗尽即停）
   REG_MAIL_API_BASE_URL / REG_MAIL_API_TOKEN  邮箱取码 API（token 可选，见 README）
   REG_MAIL_ALLOW_INSECURE                     1 放行回环 http://（本地自建 / mock）
   SENTINEL_COUNT / REGISTER_COUNT            默认数量
@@ -537,8 +555,9 @@ register 选项:
 
 注意:
   * register 默认 dry-run：不联网、不发邮件、不写真实凭证。
-  * --live 需要邮箱取码 API 配置（REG_MAIL_API_BASE_URL，契约见 README）；\
- sentinel token 由 src/flow/sentinel.rs 生成。
+  * --live 需要邮箱来源二选一：REG_MAIL_LIST_FILE（自定义清单）或 \
+ REG_MAIL_API_BASE_URL（邮箱取码 API，契约见 README）；sentinel token 由 \
+ src/flow/sentinel.rs 生成。
   * SO token 依赖 mint_so（src/so.rs），未就绪时 mint --so 只打印提示并 exit 0。
 "#
     );

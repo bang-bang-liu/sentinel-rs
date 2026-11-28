@@ -119,6 +119,11 @@ fn is_truthy(raw: Option<&str>) -> bool {
     )
 }
 
+/// `REG_MAIL_ALLOW_INSECURE=1` 真值判断（清单模式解析也要用，暴露给同层模块）。
+pub fn allow_insecure_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
+    is_truthy(lookup(ENV_ALLOW_INSECURE).as_deref())
+}
+
 /// URL 的主机部分是否是回环地址（不解析 DNS，只看字面量）。
 pub fn is_loopback_url(url: &str) -> bool {
     let rest = url
@@ -175,8 +180,8 @@ impl Mailbox {
 }
 
 /// 取码页地址必须可安全抓取：`https://`，或在 `REG_MAIL_ALLOW_INSECURE=1`
-/// 下才放行的回环 `http://`。
-fn check_fetchable_url(field: &str, url: &str, allow_insecure: bool) -> Result<()> {
+/// 下才放行的回环 `http://`。清单模式解析 `account----url` 时复用同一标准。
+pub fn check_fetchable_url(field: &str, url: &str, allow_insecure: bool) -> Result<()> {
     if url.starts_with("https://") {
         return Ok(());
     }
@@ -274,17 +279,7 @@ impl<'a> MailApiClient<'a> {
     }
 
     pub fn inbox_spec(&self, code_url: &str) -> RequestSpec {
-        RequestSpec::get("email.inbox", code_url.to_string()).with_headers(vec![
-            (
-                "accept".to_string(),
-                "text/html,application/xhtml+xml".to_string(),
-            ),
-            (
-                "cache-control".to_string(),
-                "no-cache, no-store, max-age=0".to_string(),
-            ),
-            ("pragma".to_string(), "no-cache".to_string()),
-        ])
+        inbox_spec_for(code_url)
     }
 
     pub async fn health(&self) -> Result<JsonValue> {
@@ -307,15 +302,7 @@ impl<'a> MailApiClient<'a> {
     }
 
     pub async fn fetch_inbox(&self, code_url: &str) -> Result<String> {
-        let resp = self.http()?.execute(&self.inbox_spec(code_url)).await?;
-        if !resp.is_success() {
-            bail!(
-                "取码页返回 HTTP {}: {}",
-                resp.status,
-                resp.body.chars().take(200).collect::<String>()
-            );
-        }
-        Ok(resp.body)
+        fetch_inbox_page(self.http()?, code_url).await
     }
 
     /// 轮询取码：`max_wait_secs` 内每 `interval_secs` 拉一次取码页。
@@ -325,52 +312,94 @@ impl<'a> MailApiClient<'a> {
         max_wait_secs: u64,
         interval_secs: u64,
     ) -> Result<String> {
-        let started = now_ts();
-        let deadline = Instant::now() + Duration::from_secs(max_wait_secs);
-        let interval = Duration::from_secs(interval_secs.max(1));
-        let mut baseline: Option<HashSet<String>> = None;
-        let mut last_error = String::from("尚未出现本次请求之后的新验证码");
-
-        info!(
-            "[email] 开始轮询验证码：最长 {}s，间隔 {}s",
-            max_wait_secs,
-            interval.as_secs()
-        );
-        while Instant::now() < deadline {
-            match self.fetch_inbox(code_url).await {
-                Ok(html) => {
-                    if baseline.is_none() {
-                        baseline = Some(
-                            otp::parse_cards(&html)
-                                .into_iter()
-                                .filter(|card| otp::card_timestamp(card).is_none())
-                                .filter_map(|card| card.otp())
-                                .collect(),
-                        );
-                    }
-                    let empty = HashSet::new();
-                    if let Some(code) = otp::select_fresh_otp(
-                        &html,
-                        Some(started),
-                        baseline.as_ref().unwrap_or(&empty),
-                    ) {
-                        info!("[email] 已取得验证码");
-                        return Ok(code);
-                    }
-                }
-                Err(err) => {
-                    last_error = format!("{err:#}");
-                    warn!("[email] 取码页请求失败: {last_error}");
-                }
-            }
-            let remaining = deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                break;
-            }
-            tokio::time::sleep(interval.min(remaining)).await;
-        }
-        bail!("等待邮箱验证码超时: {last_error}")
+        poll_code(self.http()?, code_url, max_wait_secs, interval_secs).await
     }
+}
+
+// ─────────────────── 独立取码（不绑定邮箱 API 服务端） ───────────────────
+// 清单模式（REG_MAIL_LIST_FILE）没有 `POST /mailboxes` 服务端，只有静态
+// code_url；取码逻辑与 mail_api 模式完全一致，抽成自由函数供两种模式复用。
+
+/// 取码页请求（no-cache 头对齐 mail_api 模式）。
+pub fn inbox_spec_for(code_url: &str) -> RequestSpec {
+    RequestSpec::get("email.inbox", code_url.to_string()).with_headers(vec![
+        (
+            "accept".to_string(),
+            "text/html,application/xhtml+xml".to_string(),
+        ),
+        (
+            "cache-control".to_string(),
+            "no-cache, no-store, max-age=0".to_string(),
+        ),
+        ("pragma".to_string(), "no-cache".to_string()),
+    ])
+}
+
+/// 拉一次取码页 HTML。
+pub async fn fetch_inbox_page(http: &Client, code_url: &str) -> Result<String> {
+    let resp = http.execute(&inbox_spec_for(code_url)).await?;
+    if !resp.is_success() {
+        bail!(
+            "取码页返回 HTTP {}: {}",
+            resp.status,
+            resp.body.chars().take(200).collect::<String>()
+        );
+    }
+    Ok(resp.body)
+}
+
+/// 轮询取码：`max_wait_secs` 内每 `interval_secs` 拉一次取码页。
+pub async fn poll_code(
+    http: &Client,
+    code_url: &str,
+    max_wait_secs: u64,
+    interval_secs: u64,
+) -> Result<String> {
+    let started = now_ts();
+    let deadline = Instant::now() + Duration::from_secs(max_wait_secs);
+    let interval = Duration::from_secs(interval_secs.max(1));
+    let mut baseline: Option<HashSet<String>> = None;
+    let mut last_error = String::from("尚未出现本次请求之后的新验证码");
+
+    info!(
+        "[email] 开始轮询验证码：最长 {}s，间隔 {}s",
+        max_wait_secs,
+        interval.as_secs()
+    );
+    while Instant::now() < deadline {
+        match fetch_inbox_page(http, code_url).await {
+            Ok(html) => {
+                if baseline.is_none() {
+                    baseline = Some(
+                        otp::parse_cards(&html)
+                            .into_iter()
+                            .filter(|card| otp::card_timestamp(card).is_none())
+                            .filter_map(|card| card.otp())
+                            .collect(),
+                    );
+                }
+                let empty = HashSet::new();
+                if let Some(code) = otp::select_fresh_otp(
+                    &html,
+                    Some(started),
+                    baseline.as_ref().unwrap_or(&empty),
+                ) {
+                    info!("[email] 已取得验证码");
+                    return Ok(code);
+                }
+            }
+            Err(err) => {
+                last_error = format!("{err:#}");
+                warn!("[email] 取码页请求失败: {last_error}");
+            }
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        tokio::time::sleep(interval.min(remaining)).await;
+    }
+    bail!("等待邮箱验证码超时: {last_error}")
 }
 
 fn now_ts() -> i64 {
