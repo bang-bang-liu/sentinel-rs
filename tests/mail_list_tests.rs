@@ -155,3 +155,38 @@ fn claim_entry_imports_list_and_remaining_tracks_available() {
     assert!(mail_list::claim_entry(&db, &list, false).is_err());
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+// ---- JSON 取码接口适配（veilimage 等返回 JSON 而非 HTML） ----
+
+#[test]
+fn json_otp_success_returns_code() {
+    use sentinel_rs::flow::email::extract_otp;
+    let body = r#"{"code":"123456","email":"a@x.com","subject":"","time":"","success":true}"#;
+    assert_eq!(
+        extract_otp(body, Some(0), &Default::default()).as_deref(),
+        Some("123456")
+    );
+}
+
+#[test]
+fn json_otp_empty_or_failed_returns_none() {
+    use sentinel_rs::flow::email::extract_otp;
+    let empty = r#"{"code":"","email":"a@x.com","subject":"","time":"","success":false}"#;
+    assert_eq!(extract_otp(empty, Some(0), &Default::default()), None);
+    let bad_code =
+        r#"{"code":"12ab56","email":"a@x.com","subject":"x","time":"","success":true}"#;
+    assert_eq!(extract_otp(bad_code, Some(0), &Default::default()), None);
+    let no_success = r#"{"code":"123456"}"#;
+    assert_eq!(extract_otp(no_success, Some(0), &Default::default()), None);
+}
+
+#[test]
+fn html_otp_still_works_after_json_support() {
+    use sentinel_rs::flow::email::extract_otp;
+    let html = r#"<article><div class="meta">时间：2026-11-28 23:20:00</div><div class="code">654321</div></article>"#;
+    // after_ts=0 → 时间戳远晚于 after，视为新码
+    assert_eq!(
+        extract_otp(html, Some(0), &Default::default()).as_deref(),
+        Some("654321")
+    );
+}

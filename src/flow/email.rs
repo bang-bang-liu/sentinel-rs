@@ -335,6 +335,30 @@ pub fn inbox_spec_for(code_url: &str) -> RequestSpec {
     ])
 }
 
+/// 从取码响应里提取验证码。
+///
+/// 两种取码接口都支持：
+/// * HTML 收件箱页：由 [`otp::select_fresh_otp`] 按"本次请求之后的新验证码"解析；
+/// * JSON API（如 veilimage）：`{"code":"123456","email":"…","success":true}`，
+///   `success=true` 且 `code` 是 6 位数字时直接采用——这类接口本身只返回当前有效码，
+///   不需要 baseline 去重（服务端保证时效）。
+///
+/// JSON 解析失败时静默回退 HTML 解析，不打断轮询。
+pub fn extract_otp(body: &str, after_ts: Option<i64>, baseline: &HashSet<String>) -> Option<String> {
+    if let Ok(value) = serde_json::from_str::<JsonValue>(body.trim()) {
+        if value.get("success").and_then(JsonValue::as_bool) == Some(true) {
+            if let Some(code) = value.get("code").and_then(JsonValue::as_str) {
+                let code = code.trim();
+                if code.len() == 6 && code.bytes().all(|b| b.is_ascii_digit()) {
+                    return Some(code.to_string());
+                }
+            }
+        }
+        return None; // 合法 JSON 但无有效码：不要把它当 HTML 再解析
+    }
+    otp::select_fresh_otp(body, after_ts, baseline)
+}
+
 /// 拉一次取码页 HTML。
 pub async fn fetch_inbox_page(http: &Client, code_url: &str) -> Result<String> {
     let resp = http.execute(&inbox_spec_for(code_url)).await?;
@@ -379,7 +403,7 @@ pub async fn poll_code(
                     );
                 }
                 let empty = HashSet::new();
-                if let Some(code) = otp::select_fresh_otp(
+                if let Some(code) = extract_otp(
                     &html,
                     Some(started),
                     baseline.as_ref().unwrap_or(&empty),
