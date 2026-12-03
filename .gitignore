@@ -28,3 +28,10 @@ __pycache__/
 /logs/
 *.tgz
 *.tar.gz
+
+# Unified manager private state and build output
+**/target/
+**/node_modules/
+**/admin.token
+**/private/
+*.bundle

@@ -1,0 +1,24 @@
+[Unit]
+Description=Sentinel unified account manager
+After=network-online.target
+Wants=network-online.target
+Conflicts=sentinel-offers.service sentinel-relogin.service
+
+[Service]
+Type=simple
+User=sentinel
+Group=sentinel
+WorkingDirectory=/opt/sentinel-manager
+ExecStart=/opt/sentinel-manager/current/bin/sentinel-manager serve --env-file /opt/sentinel-manager/.env
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=270
+UMask=0077
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=strict
+ProtectHome=true
+ReadWritePaths=/var/lib/sentinel-rs /var/lib/sentinel-offers /var/lib/sentinel-manager
+
+[Install]
+WantedBy=multi-user.target

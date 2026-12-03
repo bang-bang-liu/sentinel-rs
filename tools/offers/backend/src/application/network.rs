@@ -33,7 +33,7 @@ pub fn settings(config: &Config, results: &Results) -> Result<NetworkSettings> {
     })
 }
 
-fn redacted_proxy(raw: &str) -> Result<String> {
+pub fn redacted_proxy(raw: &str) -> Result<String> {
     let normalized = normalize_proxy_url(raw)?;
     let uri: wreq::Uri = normalized.parse()?;
     let authority = uri.authority().expect("validated proxy authority").as_str();

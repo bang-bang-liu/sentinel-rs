@@ -1,7 +1,7 @@
 use super::config::Config;
 use crate::{
     domain::{
-        campaign::{classify, Outcome},
+        campaign::{classify, Outcome, TEAM_FREE_COUPON},
         model::now,
     },
     infrastructure::http::{parse_emulation, Client, HttpResponse, RequestSpec, DEFAULT_EMULATION},
@@ -32,14 +32,21 @@ pub struct Probe {
     pub stop_until: Option<i64>,
 }
 
-pub async fn probe(client: &Client, token: &str, coupon: &str) -> Probe {
-    let url=format!("https://chatgpt.com/backend-api/promo_campaign/check_coupon?coupon={coupon}&is_coupon_from_query_param=true");
-    let spec = RequestSpec::get("offers.check", url).with_headers(vec![
+pub fn coupon_request(token: &str, coupon: &str) -> RequestSpec {
+    // Team discovery uses false; retain the existing Plus query-link behavior.
+    // Open-source request references are pinned in docs/campaigns.md.
+    let from_query = coupon != TEAM_FREE_COUPON;
+    let url = format!("https://chatgpt.com/backend-api/promo_campaign/check_coupon?coupon={coupon}&is_coupon_from_query_param={from_query}");
+    RequestSpec::get("offers.check", url).with_headers(vec![
         ("Authorization".into(), format!("Bearer {token}")),
         ("Accept".into(), "application/json".into()),
         ("Origin".into(), "https://chatgpt.com".into()),
         ("Referer".into(), "https://chatgpt.com/".into()),
-    ]);
+    ])
+}
+
+pub async fn probe(client: &Client, token: &str, coupon: &str) -> Probe {
+    let spec = coupon_request(token, coupon);
     probe_with(coupon, || client.execute(&spec)).await
 }
 

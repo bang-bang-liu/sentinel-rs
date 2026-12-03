@@ -1,7 +1,7 @@
 use super::{checker, config::Config, network};
 use crate::{
     domain::{
-        campaign::{valid_token, Outcome, COUPONS},
+        campaign::{select_coupons, valid_token, Outcome},
         model::{Account, Task},
     },
     infrastructure::{results::Results, source::Source},
@@ -41,7 +41,13 @@ impl Service {
     pub fn stopping(&self) -> bool {
         *self.stop.borrow()
     }
-    pub async fn launch(self: &Arc<Self>, all: bool, ids: Vec<i64>) -> Result<String> {
+    pub async fn launch(
+        self: &Arc<Self>,
+        all: bool,
+        ids: Vec<i64>,
+        requested_coupons: Vec<String>,
+    ) -> Result<String> {
+        let coupons = select_coupons(&requested_coupons).map_err(anyhow::Error::msg)?;
         if self.stopping() {
             bail!("service_stopping")
         }
@@ -77,11 +83,16 @@ impl Service {
         let results = self.results.clone();
         let key = self.source.key();
         let selected = accounts.clone();
-        let id = blocking(move || results.create_task(&key, &selected)).await?;
+        let task_coupons = coupons.clone();
+        let id = blocking(move || results.create_task(&key, &selected, &task_coupons)).await?;
         let service = self.clone();
         let task_id = id.clone();
         tokio::spawn(async move {
-            if service.run(&task_id, accounts, query_config).await.is_err() {
+            if service
+                .run(&task_id, accounts, query_config, coupons)
+                .await
+                .is_err()
+            {
                 let result = service.results.clone();
                 let task = task_id.clone();
                 let _ = blocking(move || {
@@ -94,7 +105,13 @@ impl Service {
         });
         Ok(id)
     }
-    async fn run(&self, id: &str, accounts: Vec<Account>, query_config: Config) -> Result<()> {
+    async fn run(
+        &self,
+        id: &str,
+        accounts: Vec<Account>,
+        query_config: Config,
+        coupons: Vec<&'static str>,
+    ) -> Result<()> {
         let result = self.results.clone();
         let task = id.to_owned();
         blocking(move || result.start_task(&task)).await?;
@@ -103,6 +120,10 @@ impl Service {
             if self.stopping() {
                 return self.end(id, "interrupted", Some("interrupted"), None).await;
             }
+            let _account_guard = tokio::select! {
+                _=cancel.changed()=>{return self.end(id,"interrupted",Some("interrupted"),None).await},
+                guard=self.source.lock(account.id)=>guard
+            };
             let source = self.source.clone();
             let a = account.clone();
             let credential = blocking(move || source.credential(a.id, &a.email)).await?;
@@ -119,7 +140,7 @@ impl Service {
                 None
             };
             let mut auth_failed = false;
-            for coupon in COUPONS {
+            for &coupon in &coupons {
                 if self.stopping() {
                     return self.end(id, "interrupted", Some("interrupted"), None).await;
                 }

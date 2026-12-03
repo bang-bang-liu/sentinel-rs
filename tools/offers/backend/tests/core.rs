@@ -4,13 +4,16 @@ use rusqlite::Connection;
 use sentinel_offers::{
     api,
     application::{
-        checker::{probe_with, retry_after},
+        checker::{coupon_request, probe_with, retry_after},
         config::Config,
         network,
         service::Service,
     },
     domain::{
-        campaign::{aggregate, classify, Eligibility::*, Outcome, COUPONS},
+        campaign::{
+            aggregate, classify, default_coupons, Eligibility::*, Outcome, COUPONS,
+            TEAM_FREE_COUPON,
+        },
         model::now,
     },
     infrastructure::{
@@ -156,10 +159,13 @@ fn isolation_history_locking_recovery_and_cooldown() {
     let f = Fixture::new();
     let accounts = f.source.accounts().unwrap();
     assert!(Results::writer(&f.config.results_db, &f.source.key()).is_err());
-    let old = f.results.create_task(&f.source.key(), &accounts).unwrap();
+    let old = f
+        .results
+        .create_task(&f.source.key(), &accounts, &COUPONS)
+        .unwrap();
     assert!(f
         .results
-        .create_task(&f.source.key(), &accounts)
+        .create_task(&f.source.key(), &accounts, &COUPONS)
         .unwrap_err()
         .to_string()
         .contains("task_busy"));
@@ -171,7 +177,10 @@ fn isolation_history_locking_recovery_and_cooldown() {
     yes.attempts = 1;
     f.results.record(&old, 1, COUPONS[0], &yes).unwrap();
     f.results.finish(&old, "completed", None, None).unwrap();
-    let new = f.results.create_task(&f.source.key(), &accounts).unwrap();
+    let new = f
+        .results
+        .create_task(&f.source.key(), &accounts, &COUPONS)
+        .unwrap();
     f.results
         .record(&new, 1, COUPONS[0], &Outcome::unknown("timeout", None))
         .unwrap();
@@ -195,8 +204,10 @@ fn isolation_history_locking_recovery_and_cooldown() {
     let (_reopened, _guard) = Results::writer(&config.results_db, &source.key()).unwrap();
     let task = results.task(&new).unwrap().unwrap();
     assert_eq!(task.status, "interrupted");
-    assert_eq!(task.completed_checks, 8);
-    let id = results.create_task(&source.key(), &accounts).unwrap();
+    assert_eq!(task.completed_checks, accounts.len() * COUPONS.len());
+    let id = results
+        .create_task(&source.key(), &accounts, &COUPONS)
+        .unwrap();
     results
         .finish(
             &id,
@@ -206,7 +217,7 @@ fn isolation_history_locking_recovery_and_cooldown() {
         )
         .unwrap();
     assert!(results
-        .create_task(&source.key(), &accounts)
+        .create_task(&source.key(), &accounts, &COUPONS)
         .unwrap_err()
         .to_string()
         .contains("rate_limited"));
@@ -246,7 +257,10 @@ fn paths_cannot_overwrite_source_state_or_sidecars() {
 fn api_and_export_models_never_contain_credentials() {
     let f = Fixture::new();
     let accounts = f.source.accounts().unwrap();
-    let id = f.results.create_task(&f.source.key(), &accounts).unwrap();
+    let id = f
+        .results
+        .create_task(&f.source.key(), &accounts, &COUPONS)
+        .unwrap();
     f.results.finish(&id, "completed", None, None).unwrap();
     let views = serde_json::to_string(&f.results.views(&accounts).unwrap()).unwrap();
     for body in [
@@ -413,7 +427,7 @@ async fn api_auth_origin_filters_export_and_busy() {
     );
     let id = f
         .results
-        .create_task(&f.source.key(), &f.source.accounts().unwrap())
+        .create_task(&f.source.key(), &f.source.accounts().unwrap(), &COUPONS)
         .unwrap();
     let post = Request::builder()
         .method("POST")
@@ -454,11 +468,14 @@ async fn api_auth_origin_filters_export_and_busy() {
 async fn missing_token_task_finishes_without_network() {
     let f = Fixture::new();
     let service = Service::new(f.config.clone(), f.source.clone(), f.results.clone());
-    let id = service.launch(false, vec![2]).await.unwrap();
+    let id = service
+        .launch(false, vec![2], default_coupons())
+        .await
+        .unwrap();
     service.wait_idle().await;
     let task = service.task(&id).await.unwrap().unwrap();
     assert_eq!(task.status, "completed");
-    assert_eq!(task.unknown_checks, 4);
+    assert_eq!(task.unknown_checks, COUPONS.len());
     for row in f.results.checks(&id).unwrap() {
         assert_eq!(row.reason.as_deref(), Some("missing_token"));
         assert_eq!(row.attempts, 0);
@@ -831,4 +848,523 @@ async fn separate_clients_keep_cookies_separate() {
     assert!(!seen[2].contains("cookie:"));
     assert!(seen[0].contains("user-agent:"));
     assert!(!seen[0].contains("user-agent: \r\n"));
+}
+
+#[test]
+fn coupon_requests_keep_team_and_plus_flags_separate() {
+    assert_eq!(COUPONS.len(), 5);
+    assert!(COUPONS.contains(&TEAM_FREE_COUPON));
+    for coupon in COUPONS {
+        let spec = coupon_request("fixture-access-token", coupon);
+        let from_query = if coupon == "team-1-month-free" {
+            "false"
+        } else {
+            "true"
+        };
+        assert_eq!(spec.url, format!("https://chatgpt.com/backend-api/promo_campaign/check_coupon?coupon={coupon}&is_coupon_from_query_param={from_query}"));
+        assert!(
+            spec.headers
+                .iter()
+                .any(|(name, value)| name == "Authorization"
+                    && value == "Bearer fixture-access-token")
+        );
+        assert!(!format!("{spec:?}").contains("fixture-access-token"));
+    }
+}
+
+#[tokio::test]
+async fn team_trial_stays_separate_and_legacy_tasks_keep_counts() {
+    let f = Fixture::new();
+    let accounts = f.source.accounts().unwrap();
+    let legacy = f
+        .results
+        .create_task(&f.source.key(), &accounts, &COUPONS)
+        .unwrap();
+    // Emulate a completed pre-upgrade task without adding synthetic Team history.
+    Connection::open(&f.config.results_db)
+        .unwrap()
+        .execute(
+            "DELETE FROM offer_checks WHERE task_id=?1 AND coupon=?2",
+            rusqlite::params![legacy, TEAM_FREE_COUPON],
+        )
+        .unwrap();
+    let outcome = |coupon: &str, state: &str| {
+        classify(
+            coupon,
+            200,
+            &format!(r#"{{"coupon":"{coupon}","state":"{state}"}}"#),
+        )
+    };
+    for account in &accounts {
+        for coupon in COUPONS.into_iter().filter(|c| *c != TEAM_FREE_COUPON) {
+            f.results
+                .record(
+                    &legacy,
+                    account.id,
+                    coupon,
+                    &outcome(coupon, "not_eligible"),
+                )
+                .unwrap();
+        }
+    }
+    f.results.finish(&legacy, "completed", None, None).unwrap();
+    let task = f.results.task(&legacy).unwrap().unwrap();
+    assert_eq!(task.total_accounts, 2);
+    assert_eq!(task.completed_accounts, 2);
+    assert_eq!(task.total_checks, 8);
+    assert_eq!(task.completed_checks, 8);
+    for view in f.results.views(&accounts).unwrap() {
+        assert_eq!(view.free_trial, NotEligible);
+        assert_eq!(view.half_price, NotEligible);
+        assert_eq!(view.team_trial, Unknown);
+        assert_eq!(view.checks.len(), 4);
+    }
+    let service = Service::new(f.config.clone(), f.source.clone(), f.results.clone());
+    let router = api::router(service, "a".repeat(64));
+    let get = |path: &str| {
+        Request::builder()
+            .uri(path)
+            .header("Host", "127.0.0.1:8787")
+            .header("Authorization", format!("Bearer {}", "a".repeat(64)))
+            .body(Body::empty())
+            .unwrap()
+    };
+    let response = router
+        .clone()
+        .oneshot(get("/api/accounts?filter=unknown"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["total"], 2);
+    assert_eq!(body["summary"]["team_eligible"], 0);
+    assert_eq!(body["summary"]["pending"], 2);
+
+    let current = f
+        .results
+        .create_task(&f.source.key(), &accounts, &COUPONS)
+        .unwrap();
+    for account in &accounts {
+        for coupon in COUPONS {
+            let state = if coupon != TEAM_FREE_COUPON {
+                "not_eligible"
+            } else if account.id == 1 {
+                "eligible"
+            } else {
+                "offline"
+            };
+            f.results
+                .record(&current, account.id, coupon, &outcome(coupon, state))
+                .unwrap();
+        }
+    }
+    f.results.finish(&current, "completed", None, None).unwrap();
+    let task = f.results.task(&current).unwrap().unwrap();
+    assert_eq!(task.total_accounts, 2);
+    assert_eq!(task.completed_accounts, 2);
+    assert_eq!(task.total_checks, 10);
+    assert_eq!(task.completed_checks, 10);
+    assert_eq!(task.unknown_checks, 1);
+    for (filter, total) in [("team", 1), ("free", 0), ("half", 0), ("unknown", 1)] {
+        let response = router
+            .clone()
+            .oneshot(get(&format!("/api/accounts?filter={filter}")))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["total"], total);
+        assert_eq!(body["summary"]["free_eligible"], 0);
+        assert_eq!(body["summary"]["half_eligible"], 0);
+        assert_eq!(body["summary"]["team_eligible"], 1);
+        assert_eq!(body["summary"]["pending"], 1);
+        if filter == "team" {
+            assert_eq!(body["items"][0]["id"], 1);
+            assert_eq!(body["items"][0]["team_trial"], "eligible");
+            assert_eq!(body["items"][0]["half_price"], "not_eligible");
+        }
+        assert!(!body.to_string().contains("SECRET"));
+    }
+    let response = router
+        .clone()
+        .oneshot(get("/api/accounts/1/offers"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let body: serde_json::Value =
+        serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(body["team_trial"], "eligible");
+    assert_eq!(body["checks"].as_array().unwrap().len(), 5);
+    for (id, expected) in [(&legacy, 8), (&current, 10)] {
+        for format in ["json", "csv"] {
+            let response = router
+                .clone()
+                .oneshot(get(&format!("/api/tasks/{id}/export?format={format}")))
+                .await
+                .unwrap();
+            assert_eq!(response.status(), 200);
+            let text = String::from_utf8(
+                response
+                    .into_body()
+                    .collect()
+                    .await
+                    .unwrap()
+                    .to_bytes()
+                    .to_vec(),
+            )
+            .unwrap();
+            assert_eq!(text.contains(TEAM_FREE_COUPON), id == &current);
+            assert!(!text.contains("SECRET"));
+            if format == "json" {
+                let rows: serde_json::Value = serde_json::from_str(&text).unwrap();
+                assert_eq!(rows.as_array().unwrap().len(), expected);
+            }
+        }
+    }
+    let later = f
+        .results
+        .create_task(&f.source.key(), &accounts, &COUPONS)
+        .unwrap();
+    f.results
+        .finish(&later, "interrupted", Some("interrupted"), None)
+        .unwrap();
+    let view = f
+        .results
+        .views(&accounts)
+        .unwrap()
+        .into_iter()
+        .find(|v| v.account.id == 1)
+        .unwrap();
+    assert_eq!(view.team_trial, Unknown);
+    let old = view
+        .last_confirmed
+        .iter()
+        .find(|c| c.coupon == TEAM_FREE_COUPON)
+        .unwrap();
+    assert_eq!(old.eligibility, Some(Eligible));
+    assert_eq!(old.task_id, current);
+}
+
+#[tokio::test]
+async fn selected_campaign_api_counts_and_validation() {
+    let f = Fixture::new();
+    let source_db = Connection::open(f.config.source_db.as_ref().unwrap()).unwrap();
+    source_db.execute("DELETE FROM accounts", []).unwrap();
+    for id in 1..=50i64 {
+        source_db
+            .execute(
+                "INSERT INTO accounts(id,email,status) VALUES(?1,?2,'registered')",
+                rusqlite::params![id, format!("fixture-{id}@example.invalid")],
+            )
+            .unwrap();
+    }
+    let service = Service::new(f.config.clone(), f.source.clone(), f.results.clone());
+    let router = api::router(service.clone(), "a".repeat(64));
+    let post = |body: serde_json::Value| {
+        Request::builder()
+            .method("POST")
+            .uri("/api/tasks")
+            .header("Host", "127.0.0.1:8787")
+            .header("Authorization", format!("Bearer {}", "a".repeat(64)))
+            .header("Content-Type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap()
+    };
+    for requested in [
+        vec![],
+        vec![TEAM_FREE_COUPON, TEAM_FREE_COUPON],
+        vec!["unknown-campaign"],
+        vec![TEAM_FREE_COUPON, "plus-unknown"],
+        vec!["team-1-month-free&is_coupon_from_query_param=true"],
+    ] {
+        let response = router
+            .clone()
+            .oneshot(post(serde_json::json!({"scope":"all","coupons":requested})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 400);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(body["error"], "invalid_coupons");
+        assert!(f.results.tasks().unwrap().is_empty());
+    }
+    for requested in [
+        serde_json::Value::Null,
+        serde_json::json!(TEAM_FREE_COUPON),
+        serde_json::json!([7]),
+    ] {
+        let response = router
+            .clone()
+            .oneshot(post(serde_json::json!({"scope":"all","coupons":requested})))
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 422);
+        assert!(f.results.tasks().unwrap().is_empty());
+    }
+    let ids: Vec<_> = (1..=50).collect();
+    let cases = [
+        (
+            serde_json::json!({"scope":"selected","account_ids":ids,"coupons":[TEAM_FREE_COUPON]}),
+            vec![TEAM_FREE_COUPON],
+            50,
+        ),
+        (
+            serde_json::json!({"scope":"all","coupons":[COUPONS[2]]}),
+            vec![COUPONS[2]],
+            50,
+        ),
+        (serde_json::json!({"scope":"all"}), COUPONS.to_vec(), 250),
+    ];
+    for (body, expected_coupons, expected_checks) in cases {
+        let response = router.clone().oneshot(post(body)).await.unwrap();
+        assert_eq!(response.status(), 202);
+        let body: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        let id = body["task_id"].as_str().unwrap();
+        service.wait_idle().await;
+        let task = service.task(id).await.unwrap().unwrap();
+        assert_eq!(task.status, "completed");
+        assert_eq!(task.total_accounts, 50);
+        assert_eq!(task.completed_accounts, 50);
+        assert_eq!(task.total_checks, expected_checks);
+        assert_eq!(task.completed_checks, expected_checks);
+        assert_eq!(task.coupons, expected_coupons);
+        let checks = f.results.checks(id).unwrap();
+        assert_eq!(checks.len(), expected_checks);
+        assert!(checks
+            .iter()
+            .all(|c| expected_coupons.contains(&c.coupon.as_str())
+                && c.attempts == 0
+                && c.reason.as_deref() == Some("missing_token")));
+        let response = router
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .uri(format!("/api/tasks/{id}/export?format=json"))
+                    .header("Host", "127.0.0.1:8787")
+                    .header("Authorization", format!("Bearer {}", "a".repeat(64)))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let rows: serde_json::Value =
+            serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes())
+                .unwrap();
+        assert_eq!(rows.as_array().unwrap().len(), expected_checks);
+        assert!(rows
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|row| expected_coupons.contains(&row["coupon"].as_str().unwrap())));
+    }
+}
+
+#[test]
+fn partial_tasks_preserve_each_campaign_latest_attempt() {
+    let f = Fixture::new();
+    let accounts = f.source.accounts().unwrap();
+    let one: Vec<_> = accounts.iter().filter(|a| a.id == 1).cloned().collect();
+    for invalid in [
+        vec![],
+        vec![TEAM_FREE_COUPON, TEAM_FREE_COUPON],
+        vec!["unknown"],
+    ] {
+        assert_eq!(
+            f.results
+                .create_task(&f.source.key(), &one, &invalid)
+                .unwrap_err()
+                .to_string(),
+            "invalid_coupons"
+        );
+        assert!(f.results.tasks().unwrap().is_empty());
+    }
+    let old = f
+        .results
+        .create_task(&f.source.key(), &accounts, &COUPONS)
+        .unwrap();
+    for account in &accounts {
+        for coupon in COUPONS {
+            let outcome = classify(
+                coupon,
+                200,
+                &format!(r#"{{"coupon":"{coupon}","state":"eligible"}}"#),
+            );
+            f.results
+                .record(&old, account.id, coupon, &outcome)
+                .unwrap();
+        }
+    }
+    f.results.finish(&old, "completed", None, None).unwrap();
+    let old_time = now() - 86400;
+    Connection::open(&f.config.results_db)
+        .unwrap()
+        .execute(
+            "UPDATE offer_checks SET checked_at=?1 WHERE task_id=?2",
+            rusqlite::params![old_time, old],
+        )
+        .unwrap();
+    let team = f
+        .results
+        .create_task(&f.source.key(), &one, &[TEAM_FREE_COUPON])
+        .unwrap();
+    let task = f.results.task(&team).unwrap().unwrap();
+    assert_eq!(task.total_accounts, 1);
+    assert_eq!(task.total_checks, 1);
+    assert_eq!(task.coupons, [TEAM_FREE_COUPON]);
+    let view = f.results.views(&one).unwrap().remove(0);
+    assert_eq!(view.free_trial, Eligible);
+    assert_eq!(view.half_price, Eligible);
+    assert_eq!(view.team_trial, Unknown);
+    assert_eq!(view.checks.len(), 5);
+    let pending = view
+        .checks
+        .iter()
+        .find(|c| c.coupon == TEAM_FREE_COUPON)
+        .unwrap();
+    assert_eq!(pending.execution_status, "pending");
+    assert_eq!(pending.task_id, team);
+    assert!(pending.checked_at.is_none());
+    f.results
+        .record(
+            &team,
+            1,
+            TEAM_FREE_COUPON,
+            &Outcome::unknown("timeout", None),
+        )
+        .unwrap();
+    f.results.finish(&team, "completed", None, None).unwrap();
+    let half = f
+        .results
+        .create_task(&f.source.key(), &one, &[COUPONS[2]])
+        .unwrap();
+    let no = classify(
+        COUPONS[2],
+        200,
+        &format!(r#"{{"coupon":"{}","state":"not_eligible"}}"#, COUPONS[2]),
+    );
+    f.results.record(&half, 1, COUPONS[2], &no).unwrap();
+    f.results.finish(&half, "completed", None, None).unwrap();
+    let view = f.results.views(&one).unwrap().remove(0);
+    assert_eq!(view.free_trial, Eligible);
+    assert_eq!(view.half_price, Eligible);
+    assert_eq!(view.team_trial, Unknown);
+    assert_eq!(view.latest_task_id.as_deref(), Some(half.as_str()));
+    for check in &view.checks {
+        if check.coupon == TEAM_FREE_COUPON {
+            assert_eq!(check.task_id, team);
+            assert_eq!(check.eligibility, Some(Unknown));
+        } else if check.coupon == COUPONS[2] {
+            assert_eq!(check.task_id, half);
+            assert_eq!(check.eligibility, Some(NotEligible));
+        } else {
+            assert_eq!(check.task_id, old);
+            assert_eq!(check.eligibility, Some(Eligible));
+            assert_eq!(check.checked_at, Some(old_time));
+        }
+    }
+    let team_history = view
+        .last_confirmed
+        .iter()
+        .find(|c| c.coupon == TEAM_FREE_COUPON)
+        .unwrap();
+    assert_eq!(team_history.task_id, old);
+    assert_eq!(team_history.eligibility, Some(Eligible));
+    let untouched = f
+        .results
+        .views(&accounts)
+        .unwrap()
+        .into_iter()
+        .find(|v| v.account.id == 2)
+        .unwrap();
+    assert_eq!(untouched.latest_task_id, Some(old));
+    assert_eq!(untouched.team_trial, Eligible);
+    assert_eq!(f.results.checks(&team).unwrap().len(), 1);
+    assert_eq!(f.results.checks(&half).unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn single_campaign_limits_outbound_attempts_to_that_campaign() {
+    use std::io::{Read, Write};
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    };
+    use std::time::{Duration, Instant};
+    let f = Fixture::new();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    f.results
+        .set_query_proxy(Some(&format!("http://{address}")))
+        .unwrap();
+    let done = Arc::new(AtomicBool::new(false));
+    let stop = done.clone();
+    let proxy = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let mut count = 0;
+        while !stop.load(Ordering::Relaxed) && Instant::now() < deadline {
+            match listener.accept() {
+                Ok((mut stream, _)) => {
+                    stream
+                        .set_read_timeout(Some(Duration::from_secs(3)))
+                        .unwrap();
+                    let mut bytes = Vec::new();
+                    let mut chunk = [0u8; 1024];
+                    while !bytes.windows(4).any(|b| b == b"\r\n\r\n") {
+                        let n = stream.read(&mut chunk).unwrap();
+                        assert!(n > 0);
+                        bytes.extend_from_slice(&chunk[..n]);
+                    }
+                    assert!(String::from_utf8(bytes)
+                        .unwrap()
+                        .to_lowercase()
+                        .starts_with("connect chatgpt.com:443 "));
+                    count += 1;
+                    stream.write_all(b"HTTP/1.1 502 Bad Gateway\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").unwrap();
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    std::thread::sleep(Duration::from_millis(5))
+                }
+                Err(e) => panic!("proxy fixture failed: {e}"),
+            }
+        }
+        count
+    });
+    let service = Service::new(f.config.clone(), f.source.clone(), f.results.clone());
+    let id = service
+        .launch(false, vec![1], vec![TEAM_FREE_COUPON.into()])
+        .await
+        .unwrap();
+    let completed = tokio::time::timeout(Duration::from_secs(12), async {
+        loop {
+            let task = service.task(&id).await.unwrap().unwrap();
+            if task.status == "completed" {
+                break task;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await;
+    done.store(true, Ordering::Relaxed);
+    let attempts = proxy.join().unwrap();
+    if completed.is_err() {
+        service.shutdown();
+        service.wait_idle().await;
+    }
+    let task = completed.expect("single campaign exceeded its retry budget");
+    assert_eq!(task.total_checks, 1);
+    assert_eq!(task.completed_checks, 1);
+    assert_eq!(attempts, 3);
+    let checks = f.results.checks(&id).unwrap();
+    assert_eq!(checks.len(), 1);
+    assert_eq!(checks[0].coupon, TEAM_FREE_COUPON);
+    assert_eq!(checks[0].attempts, 3);
+    assert_eq!(checks[0].reason.as_deref(), Some("network_error"));
 }

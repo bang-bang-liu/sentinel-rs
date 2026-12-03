@@ -1,19 +1,18 @@
 # Sentinel Offers 使用与部署
 
-设计版本 v1.1；当前程序版本 0.1.1。两者是不同的版本号。构建和线上实测结论记录在 `verification.md`。
+设计版本 v1.1；当前程序版本 0.1.3。两者是不同的版本号。构建和线上实测结论记录在 `verification.md`。
 
 ## 目录与边界
 
-统一源码仓库可克隆到任意工作目录，以下目录均为部署模板示例。源码合并后仍保留独立二进制、服务、配置和结果库。
+源码仓库可克隆到任意工作目录，以下目录均为部署模板示例。
 
 ```text
-/opt/sentinel-rs/source/       统一源码仓库
-  tools/offers/               优惠工具独立 workspace
+/opt/sentinel-offers/
+  source/                     完整独立源码
     backend/                  Rust 后端、测试、结果库迁移
     frontend/                 HTML、CSS、JavaScript UI
     deploy/                   构建、安装、启动和服务模板
     docs/                     设计与操作文档
-/opt/sentinel-offers/
   releases/<版本>/bin/         独立二进制
   current -> releases/<版本>
   start                       手动入口
@@ -42,9 +41,9 @@ ssh -N -o ExitOnForwardFailure=yes -L 8787:127.0.0.1:8787 offers-host
 ssh offers-host "cat /var/lib/sentinel-offers/admin.token"
 ```
 
-页面选中账号后点击“检测所选账号”，或主动点击“全量检测”。全量检测包含源库全部当前账号，缺少令牌的记录会直接标明原因。没有自动定时检测。空闲页面每 15 秒刷新本地记录，任务执行时每 2 秒刷新。
+先在“检测活动”选择要查询的一项活动，再勾选账号并点击“检测所选账号”；也可点击“检测全部账号”，对源库全部当前账号查询同一活动。默认选择 Team 免费 1 个月，需要同时检测五项时显式选择“全部活动”。按钮显示预计检测项数，例如 50 个账号 × 1 项 Team 活动 = 50 项，选择全部活动时为 250 项。上方资格筛选仅改变列表，不决定检测活动或“检测全部账号”的账号范围。缺少令牌的记录会直接标明原因。没有自动定时检测。空闲页面每 15 秒刷新本地记录，任务执行时每 2 秒刷新。
 
-四个活动分别展示。半价统计只要一种期限明确符合就计入；只有三种都明确不符合时才判定没有半价。异常、未知状态、活动 offline、403 和 401 均不等于“不符合”。历史可信结果会在详情中标明旧时间，不能充当当前结论。
+五个活动分别展示。Plus 免费与 Team 免费各有独立统计和筛选；Team 不计入 Plus 半价。升级前的四项活动任务保留原始记录，未查询的 Team 显示待确认。各活动分别展示其最近一次查询结果：本次未选中的活动保留原记录、原检查时间并标记“此前”；详情中说明最近一批未检测此活动。重新查询后如果失败或仍未完成，该活动显示待确认，历史明确结果只作为详情参考。请求参数依据见 `campaigns.md`。半价统计只要一种期限明确符合就计入；只有三种都明确不符合时才判定没有半价。异常、未知状态、活动 offline、403 和 401 均不等于“不符合”。统计和资格筛选基于各活动各自的最近一次尝试，可能来自不同批次；请结合该活动的检查时间判断时效。
 
 ## 命令行
 
@@ -71,7 +70,7 @@ runuser -u sentinel -- /opt/sentinel-offers/start check --account-id 123
 systemctl start sentinel-offers
 ```
 
-`123` 为示例账号 ID，请从看板或 dry-run 输出中获取。检测退出码：0 = 全部活动得到明确结论，2 = 含未知、缺凭据或中断，1 = 任务级错误。明确“不符合”属于成功查询。
+`123` 为示例账号 ID，请从看板或 dry-run 输出中获取。CLI check 仍默认检测全部五项。检测退出码：0 = 全部活动得到明确结论，2 = 含未知、缺凭据或中断，1 = 任务级错误。明确“不符合”属于成功查询。
 
 导出不触发网络请求，也不占写入锁，服务运行中可用：
 
@@ -104,19 +103,17 @@ OFFERS_LOG=info
 
 ## 构建、发布、回滚
 
-服务器使用独立 Rust 工具链。新环境可将 `https://github.com/bang-bang-liu/sentinel-rs.git` 克隆到 `/opt/sentinel-rs/source`，然后进入 `tools/offers/`。本工具仍拥有自己的 `Cargo.lock` 和 `target`，不加入根注册包或重登工具的 workspace。下面从已配置 Rust 的终端运行，非默认工具链安装路径应由部署方自行配置：
+服务器使用独立 Rust 工具链。可先在新环境执行 `git clone https://github.com/bang-bang-liu/sentinel-rs-offers.git`；新项目拥有自己的 Cargo.lock 和 target。下面从已配置 Rust 的终端运行，非默认工具链安装路径应由部署方自行配置：
 
 ```bash
-cd /opt/sentinel-rs/source/tools/offers
+cd /opt/sentinel-offers/source
 bash deploy/build.sh
 # 使用一个全新 release 名称，禁止覆盖旧版本
-sudo bash deploy/install.sh 0.1.1-YYYYMMDD-HHMMSS
+sudo bash deploy/install.sh 0.1.3-YYYYMMDD-HHMMSS
 systemctl enable --now sentinel-offers
 ```
 
 后续升级已运行服务时，安装完执行 `systemctl restart sentinel-offers`。编译需要 C/C++、CMake、libclang；本机 Windows 可在已安装 LLVM、NASM、CMake 和 Rust 的 MSVC 开发者终端运行 `deploy/build.ps1`。本次交付以服务器 Linux 构建实测为准。
-
-合并前的 `/opt/sentinel-offers/source` 可保留为历史源码，后续维护使用统一仓库。仅调整源码仓库无需执行安装、切换 `current` 或重启服务；既有运行配置和数据库继续沿用。
 
 停止工具：`systemctl stop sentinel-offers`。同时取消开机启动：`systemctl disable sentinel-offers`。只操作新工具服务，不影响原注册程序。
 
@@ -133,3 +130,8 @@ systemctl start sentinel-offers
 源库和新结果目录都属于 sentinel，保持原库既有权限。本工具以 SQLite READ_ONLY + query_only 强制账号库只读；同一 OS 用户不代表操作系统完全剥夺了源库写权限。systemd 配置保留 WAL 读取所需的共享内存辅助文件访问。
 
 界面按用户要求仅提供电脑端布局，建议使用宽度 1180px 以上的桌面浏览器窗口，不提供手机和平板专用布局。
+
+
+## 可选浏览器回归
+
+在测试主机准备 Node、Playwright 和 Chromium 后，执行 `node frontend/tests/ui-smoke.cjs --mock` 可使用合成资料验证界面。`OFFERS_TEST_PLAYWRIGHT` 可指向已安装的 Playwright 包，`OFFERS_TEST_ARTIFACTS` 可指定源码目录外的私有产物目录。Linux 默认使用 Playwright Chromium，Windows 默认使用 Edge；设置 `OFFERS_TEST_BROWSER_CHANNEL` 可显式指定浏览器通道。部署服务本身不依赖 Node 或浏览器。

@@ -4,7 +4,7 @@ use crate::{
         service::{blocking, Service},
     },
     domain::{
-        campaign::Eligibility,
+        campaign::{default_coupons, Eligibility},
         model::{now, Summary},
     },
     infrastructure::{export, http::normalize_proxy_url, results::private_file},
@@ -56,9 +56,10 @@ pub fn admin_token(path: &Path) -> anyhow::Result<String> {
 
 pub fn router(service: Arc<Service>, token: String) -> Router {
     let state = ApiState {
-        service,
-        token: Arc::new(token),
+        service: service.clone(),
+        token: Arc::new(token.clone()),
     };
+    let api = api_router(service, token);
     Router::new()
         .route(
             "/",
@@ -83,6 +84,16 @@ pub fn router(service: Arc<Service>, token: String) -> Router {
             }),
         )
         .route("/health", get(|| async { Json(json!({"status":"ok"})) }))
+        .merge(api)
+        .layer(middleware::from_fn_with_state(state, guard))
+}
+
+pub fn api_router(service: Arc<Service>, token: String) -> Router {
+    let state = ApiState {
+        service,
+        token: Arc::new(token),
+    };
+    Router::new()
         .route("/api/accounts", get(accounts))
         .route("/api/accounts/{id}/offers", get(account))
         .route("/api/settings/proxy", get(proxy_settings).put(save_proxy))
@@ -202,7 +213,7 @@ struct AccountQuery {
 }
 async fn accounts(State(state): State<ApiState>, Query(query): Query<AccountQuery>) -> ApiResult {
     let filter = query.filter.as_deref().unwrap_or("all");
-    if !["all", "free", "half", "unknown", "missing_token"].contains(&filter)
+    if !["all", "free", "half", "team", "unknown", "missing_token"].contains(&filter)
         || query.q.as_ref().is_some_and(|q| q.len() > 256)
     {
         return Err(error(StatusCode::BAD_REQUEST, "invalid_filter"));
@@ -232,10 +243,16 @@ async fn accounts(State(state): State<ApiState>, Query(query): Query<AccountQuer
             .iter()
             .filter(|v| v.half_price == Eligibility::Eligible)
             .count(),
+        team_eligible: views
+            .iter()
+            .filter(|v| v.team_trial == Eligibility::Eligible)
+            .count(),
         pending: views
             .iter()
             .filter(|v| {
-                v.free_trial == Eligibility::Unknown || v.half_price == Eligibility::Unknown
+                v.free_trial == Eligibility::Unknown
+                    || v.half_price == Eligibility::Unknown
+                    || v.team_trial == Eligibility::Unknown
             })
             .count(),
     };
@@ -246,8 +263,11 @@ async fn accounts(State(state): State<ApiState>, Query(query): Query<AccountQuer
         .filter(|v| match filter {
             "free" => v.free_trial == Eligibility::Eligible,
             "half" => v.half_price == Eligibility::Eligible,
+            "team" => v.team_trial == Eligibility::Eligible,
             "unknown" => {
-                v.free_trial == Eligibility::Unknown || v.half_price == Eligibility::Unknown
+                v.free_trial == Eligibility::Unknown
+                    || v.half_price == Eligibility::Unknown
+                    || v.team_trial == Eligibility::Unknown
             }
             "missing_token" => !v.account.has_token,
             _ => true,
@@ -290,6 +310,8 @@ struct CreateTask {
     scope: String,
     #[serde(default)]
     account_ids: Vec<i64>,
+    #[serde(default = "default_coupons")]
+    coupons: Vec<String>,
 }
 async fn create_task(State(state): State<ApiState>, Json(body): Json<CreateTask>) -> ApiResult {
     if !["all", "selected"].contains(&body.scope.as_str())
@@ -299,7 +321,7 @@ async fn create_task(State(state): State<ApiState>, Json(body): Json<CreateTask>
     }
     match state
         .service
-        .launch(body.scope == "all", body.account_ids)
+        .launch(body.scope == "all", body.account_ids, body.coupons)
         .await
     {
         Ok(id) => Ok((StatusCode::ACCEPTED, Json(json!({"task_id":id}))).into_response()),
@@ -323,6 +345,7 @@ async fn create_task(State(state): State<ApiState>, Json(body): Json<CreateTask>
                 }
                 "select_all_or_account_ids"
                 | "invalid_account_ids"
+                | "invalid_coupons"
                 | "account_not_found"
                 | "no_accounts_selected"
                 | "invalid_proxy"

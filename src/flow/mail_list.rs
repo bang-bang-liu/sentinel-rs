@@ -4,7 +4,7 @@
 //! 每行一条：`email----code_url`；`#` 开头为注释，空行跳过。例：
 //! ```text
 //! # 注释行
-//! hassock-38.helots@icloud.com----https://mail.example.com/api/v1/code?key=...
+//! account@example.invalid----https://mail.example.com/api/v1/code?key=...
 //! ```
 //!
 //! ### 运行方式

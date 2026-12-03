@@ -1,11 +1,8 @@
 # Sentinel Offers
 
-按 v1.1 设计开发的独立 Rust 账号优惠查询工具与 Web 看板（程序版本 0.1.1）。
+按 v1.1 设计开发的独立 Rust 账号优惠查询工具与 Web 看板（程序版本 0.1.3）。
 
-源码位于 `sentinel-rs` 仓库的 `tools/offers/`，作为独立 workspace 维护；原
-`sentinel-rs-offers` 仓库的提交历史已保留。入口和其他工具见[仓库说明](../../README.md)。
-
-读取现有 SQLite 账号库的邮箱、状态和 access_token，查询免费一个月及三种期限的 Plus 半价活动，写入独立 offers.db。源库连接强制只读。无注册、登录刷新、2FA、兑换或支付操作。
+读取现有 SQLite 账号库的邮箱、状态和 access_token，查询 Plus 免费一个月、三种期限的 Plus 半价活动，以及 Team 免费一个月活动，写入独立 offers.db。源库连接强制只读。无注册、登录刷新、2FA、兑换或支付操作。
 
 ## 源码
 
@@ -18,7 +15,7 @@
 
 ## 构建
 
-Linux 需要 Rust、C/C++、CMake、libclang。在统一仓库根目录执行 `bash tools/offers/deploy/build.sh`，或进入本目录执行 `bash deploy/build.sh`。Windows 环境要求与入口见 `docs/operations.md`。低内存服务器建议使用单任务编译。
+Linux 需要 Rust、C/C++、CMake、libclang；执行 `bash deploy/build.sh`。Windows 环境要求与入口见 `docs/operations.md`。低内存服务器建议使用单任务编译。
 
 ## 使用
 
@@ -27,6 +24,8 @@ Linux 需要 Rust、C/C++、CMake、libclang。在统一仓库根目录执行 `b
 看板提供“查询代理”设置，可保存 HTTP / HTTPS / SOCKS5 / SOCKS5H 代理，或切换直连。设置保存在独立结果库中，下一批检测生效，重启后保留；页面只显示脱敏地址。代理由后端服务器连接，失败不会自动直连。
 
 完整操作见 [操作手册](docs/operations.md)，脱敏验证结果见 [验证记录](docs/verification.md)，架构见 [设计文档](docs/design.md)。
+
+活动目录及请求参数依据见 [活动说明](docs/campaigns.md)。Team 免费试用独立展示、筛选和统计；面板可选择单独活动或全部五项，默认 Team 免费。检测项数等于账号数乘以所选活动数；单项检测保留其他活动的原结果和检查时间。
 
 活动接口不是稳定公共 API。工具分别展示明确资格与未知状态，不将认证失败、限流、网络故障或协议变化解释为没有优惠。
 

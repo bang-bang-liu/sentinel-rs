@@ -1,5 +1,8 @@
 use crate::domain::{
-    campaign::{aggregate, Eligibility, Outcome, COUPONS},
+    campaign::{
+        aggregate, select_coupons, Eligibility, Outcome, COUPONS, HALF_PRICE_COUPONS,
+        PLUS_FREE_COUPON, TEAM_FREE_COUPON,
+    },
     model::{now, Account, AccountView, Check, Task},
 };
 use anyhow::{bail, Context, Result};
@@ -160,7 +163,13 @@ impl Results {
             |r| r.get(0),
         )?)
     }
-    pub fn create_task(&self, source: &str, accounts: &[Account]) -> Result<String> {
+    pub fn create_task(
+        &self,
+        source: &str,
+        accounts: &[Account],
+        requested_coupons: &[&str],
+    ) -> Result<String> {
+        let coupons = select_coupons(requested_coupons).map_err(anyhow::Error::msg)?;
         let mut c = self.connect()?;
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let busy: bool = tx.query_row(
@@ -182,7 +191,7 @@ impl Results {
         let id = uuid::Uuid::new_v4().to_string();
         tx.execute("INSERT INTO offer_tasks(task_id,source_key,status,created_at) VALUES(?1,?2,'queued',?3)",params![id,source,now()])?;
         for a in accounts {
-            for coupon in COUPONS {
+            for coupon in &coupons {
                 tx.execute("INSERT INTO offer_checks(task_id,account_id,email,coupon,execution_status,attempts) VALUES(?1,?2,?3,?4,'pending',0)",params![id,a.id,a.email,coupon])?;
             }
         }
@@ -237,32 +246,62 @@ impl Results {
     }
     pub fn views(&self, accounts: &[Account]) -> Result<Vec<AccountView>> {
         let c = self.read()?;
+        let mut latest_check = c.prepare("SELECT c.task_id,c.account_id,c.email,c.coupon,c.execution_status,c.eligibility,c.reason,c.http_status,c.upstream_state,c.attempts,c.checked_at,c.redemption_status FROM offer_checks c JOIN offer_tasks t ON t.task_id=c.task_id WHERE c.account_id=?1 AND c.email=?2 AND c.coupon=?3 ORDER BY t.rowid DESC LIMIT 1")?;
+        let mut confirmed_check = c.prepare("SELECT c.task_id,c.account_id,c.email,c.coupon,c.execution_status,c.eligibility,c.reason,c.http_status,c.upstream_state,c.attempts,c.checked_at,c.redemption_status FROM offer_checks c JOIN offer_tasks t ON t.task_id=c.task_id WHERE c.account_id=?1 AND c.email=?2 AND c.coupon=?3 AND c.eligibility IN ('eligible','not_eligible') ORDER BY t.rowid DESC LIMIT 1")?;
         accounts.iter().map(|a| {
-            let latest:Option<String>=c.query_row("SELECT c.task_id FROM offer_checks c JOIN offer_tasks t ON t.task_id=c.task_id WHERE c.account_id=?1 AND c.email=?2 ORDER BY t.rowid DESC LIMIT 1",params![a.id,a.email],|r|r.get(0)).optional()?;
-            let checks=match &latest {Some(id)=>checks_from(&c,id,Some(a.id))?,None=>vec![]};
-            let get=|coupon:&str|checks.iter().find(|r|r.coupon==coupon).and_then(|r|r.eligibility).unwrap_or(Eligibility::Unknown);
-            let free_trial=get(COUPONS[0]);
-            let half_price=aggregate(COUPONS[1..].iter().map(|coupon|get(coupon)));
-            let mut confirmed=Vec::new();
+            let latest: Option<String> = c.query_row("SELECT c.task_id FROM offer_checks c JOIN offer_tasks t ON t.task_id=c.task_id WHERE c.account_id=?1 AND c.email=?2 ORDER BY t.rowid DESC LIMIT 1", params![a.id,a.email], |r| r.get(0)).optional()?;
+            let mut checks = Vec::new();
+            let mut confirmed = Vec::new();
+            // Each campaign keeps its own latest attempt, including pending or unknown results.
+            // A partial task must not hide other campaigns or revive an older success.
             for coupon in COUPONS {
-                let found=c.query_row("SELECT c.task_id,c.account_id,c.email,c.coupon,c.execution_status,c.eligibility,c.reason,c.http_status,c.upstream_state,c.attempts,c.checked_at,c.redemption_status FROM offer_checks c JOIN offer_tasks t ON t.task_id=c.task_id WHERE c.account_id=?1 AND c.email=?2 AND c.coupon=?3 AND c.eligibility IN ('eligible','not_eligible') ORDER BY t.rowid DESC LIMIT 1",params![a.id,a.email,coupon],check_row).optional()?;
-                if let Some(row)=found {confirmed.push(row)}
+                if let Some(row) = latest_check.query_row(params![a.id,a.email,coupon], check_row).optional()? {
+                    checks.push(row);
+                }
+                if let Some(row) = confirmed_check.query_row(params![a.id,a.email,coupon], check_row).optional()? {
+                    confirmed.push(row);
+                }
             }
-            Ok(AccountView{account:a.clone(),free_trial,half_price,checked_at:checks.iter().filter_map(|r|r.checked_at).max(),latest_task_id:latest,checks,last_confirmed:confirmed})
+            let get = |coupon: &str| checks.iter().find(|r| r.coupon == coupon)
+                .and_then(|r| r.eligibility).unwrap_or(Eligibility::Unknown);
+            let free_trial = get(PLUS_FREE_COUPON);
+            let half_price = aggregate(HALF_PRICE_COUPONS.iter().map(|coupon| get(coupon)));
+            let team_trial = get(TEAM_FREE_COUPON);
+            Ok(AccountView {
+                account: a.clone(), free_trial, half_price, team_trial,
+                checked_at: checks.iter().filter_map(|r| r.checked_at).max(),
+                latest_task_id: latest, checks, last_confirmed: confirmed,
+            })
         }).collect()
     }
 }
 
 fn task_from(c: &Connection, id: &str) -> Result<Option<Task>> {
-    let task=c.query_row("SELECT task_id,status,created_at,started_at,finished_at,stop_reason,retry_after_at FROM offer_tasks WHERE task_id=?1",[id],|r|Ok(Task{task_id:r.get(0)?,status:r.get(1)?,created_at:r.get(2)?,started_at:r.get(3)?,finished_at:r.get(4)?,stop_reason:r.get(5)?,retry_after_at:r.get(6)?,total_accounts:0,completed_accounts:0,total_checks:0,completed_checks:0,unknown_checks:0})).optional()?;
+    let task=c.query_row("SELECT task_id,status,created_at,started_at,finished_at,stop_reason,retry_after_at FROM offer_tasks WHERE task_id=?1",[id],|r|Ok(Task{task_id:r.get(0)?,status:r.get(1)?,created_at:r.get(2)?,started_at:r.get(3)?,finished_at:r.get(4)?,stop_reason:r.get(5)?,retry_after_at:r.get(6)?,coupons:vec![],total_accounts:0,completed_accounts:0,total_checks:0,completed_checks:0,unknown_checks:0})).optional()?;
     let Some(mut task) = task else {
         return Ok(None);
     };
     let (total,finished,unknown):(usize,usize,usize)=c.query_row("SELECT count(*),coalesce(sum(execution_status='finished'),0),coalesce(sum(eligibility='unknown'),0) FROM offer_checks WHERE task_id=?1",[id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    let mut q =
+        c.prepare("SELECT DISTINCT coupon FROM offer_checks WHERE task_id=?1 ORDER BY coupon")?;
+    task.coupons = q
+        .query_map([id], |r| r.get::<_, String>(0))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    task.coupons.sort_by_key(|coupon| {
+        COUPONS
+            .iter()
+            .position(|known| *known == coupon)
+            .unwrap_or(COUPONS.len())
+    });
     task.total_checks = total;
     task.completed_checks = finished;
     task.unknown_checks = unknown;
-    task.total_accounts = total / COUPONS.len();
+    // Historical tasks may contain fewer campaigns than the current catalog.
+    task.total_accounts = c.query_row(
+        "SELECT count(DISTINCT account_id) FROM offer_checks WHERE task_id=?1",
+        [id],
+        |r| r.get(0),
+    )?;
     task.completed_accounts=c.query_row("SELECT count(*) FROM (SELECT account_id FROM offer_checks WHERE task_id=?1 GROUP BY account_id HAVING sum(execution_status!='finished')=0)",[id],|r|r.get(0))?;
     Ok(Some(task))
 }

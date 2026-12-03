@@ -39,6 +39,8 @@ pub struct Task {
     pub finished_at: Option<i64>,
     pub stop_reason: Option<String>,
     pub retry_after_at: Option<i64>,
+    #[serde(default)]
+    pub coupons: Vec<String>,
     pub total_accounts: usize,
     pub completed_accounts: usize,
     pub total_checks: usize,
@@ -52,6 +54,7 @@ pub struct AccountView {
     pub account: Account,
     pub free_trial: Eligibility,
     pub half_price: Eligibility,
+    pub team_trial: Eligibility,
     pub latest_task_id: Option<String>,
     pub checked_at: Option<i64>,
     pub checks: Vec<Check>,
@@ -64,6 +67,7 @@ pub struct Summary {
     pub missing_token: usize,
     pub free_eligible: usize,
     pub half_eligible: usize,
+    pub team_eligible: usize,
     pub pending: usize,
 }
 

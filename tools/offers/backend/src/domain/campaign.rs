@@ -1,11 +1,36 @@
 use serde::{Deserialize, Serialize};
 
-pub const COUPONS: [&str; 4] = [
-    "plus-1-month-free",
+pub const PLUS_FREE_COUPON: &str = "plus-1-month-free";
+pub const TEAM_FREE_COUPON: &str = "team-1-month-free";
+pub const HALF_PRICE_COUPONS: [&str; 3] = [
     "plus-1-month-50-pct-off",
     "plus-2-months-50-pct-off",
     "plus-3-months-50-pct-off",
 ];
+pub const COUPONS: [&str; 5] = [
+    PLUS_FREE_COUPON,
+    HALF_PRICE_COUPONS[0],
+    HALF_PRICE_COUPONS[1],
+    HALF_PRICE_COUPONS[2],
+    TEAM_FREE_COUPON,
+];
+
+pub fn default_coupons() -> Vec<String> {
+    COUPONS.iter().map(|coupon| (*coupon).to_owned()).collect()
+}
+
+/// Reject empty, unknown and duplicate selections; preserve catalog request order.
+pub fn select_coupons<T: AsRef<str>>(requested: &[T]) -> Result<Vec<&'static str>, &'static str> {
+    let selected: Vec<_> = COUPONS
+        .iter()
+        .copied()
+        .filter(|coupon| requested.iter().any(|value| value.as_ref() == *coupon))
+        .collect();
+    if selected.is_empty() || selected.len() != requested.len() {
+        return Err("invalid_coupons");
+    }
+    Ok(selected)
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]

@@ -126,7 +126,13 @@ async fn run(config: Config) -> Result<u8> {
             .await?;
         return Ok(0);
     }
-    let id = service.launch(config.all, config.ids.clone()).await?;
+    let id = service
+        .launch(
+            config.all,
+            config.ids.clone(),
+            sentinel_offers::domain::campaign::default_coupons(),
+        )
+        .await?;
     println!("task_id={id}");
     let task = loop {
         if let Some(task) = service.task(&id).await? {

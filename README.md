@@ -1,3 +1,5 @@
+> 统一账号管理面板：见 [tools/manager](tools/manager/README.md)。优惠检测、账户重登、密码与 TOTP 查询共用一个管理服务；注册 CLI 继续按本文使用。
+
 # sentinel-rs（开源版）
 
 OpenAI 注册链路中 **Sentinel token** 的 Rust 重实现，加上一套可用 `--live` 跑通的注册流程。

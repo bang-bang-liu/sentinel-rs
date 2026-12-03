@@ -1,6 +1,6 @@
 use crate::domain::model::{Account, Credential};
 use anyhow::{bail, Context, Result};
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use rusqlite::{Connection, OpenFlags};
 use std::{
     path::{Path, PathBuf},
     time::Duration,
@@ -9,12 +9,14 @@ use std::{
 #[derive(Clone)]
 pub struct Source {
     path: PathBuf,
+    store: sentinel_accounts::Store,
 }
 
 impl Source {
     pub fn open(path: &Path) -> Result<Self> {
         let this = Self {
             path: path.canonicalize().context("source_db_missing")?,
+            store: sentinel_accounts::Store::new(path),
         };
         let c = this.connection()?;
         let mut q = c.prepare("PRAGMA table_info(accounts)")?;
@@ -50,31 +52,25 @@ impl Source {
         Ok(c)
     }
     pub fn accounts(&self) -> Result<Vec<Account>> {
-        let c = self.connection()?;
-        let mut s=c.prepare("SELECT id,email,status,coalesce(length(trim(access_token))>0,0) FROM accounts ORDER BY id DESC")?;
-        let rows = s
-            .query_map([], |r| {
-                Ok(Account {
-                    id: r.get(0)?,
-                    email: r.get(1)?,
-                    status: r.get(2)?,
-                    has_token: r.get(3)?,
-                })
-            })?
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        Ok(rows)
+        Ok(self
+            .store
+            .offer_accounts()?
+            .into_iter()
+            .map(|(id, email, status, has_token)| Account {
+                id,
+                email,
+                status,
+                has_token,
+            })
+            .collect())
     }
     pub fn credential(&self, id: i64, email: &str) -> Result<Option<Credential>> {
-        let c = self.connection()?;
-        Ok(c.query_row(
-            "SELECT coalesce(access_token,'') FROM accounts WHERE id=?1 AND email=?2",
-            params![id, email],
-            |r| {
-                Ok(Credential {
-                    access_token: r.get::<_, String>(0)?.trim().into(),
-                })
-            },
-        )
-        .optional()?)
+        Ok(self
+            .store
+            .access_token(id, email)?
+            .map(|access_token| Credential { access_token }))
+    }
+    pub async fn lock(&self, id: i64) -> tokio::sync::OwnedMutexGuard<()> {
+        self.store.lock(id).await
     }
 }
