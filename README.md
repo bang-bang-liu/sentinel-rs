@@ -155,9 +155,10 @@ bash ./start.sh -n 1 --concurrency 1
 | `SENTINEL_LIVE_REGISTER` | `1` 才真的联网注册 | `0`（dry-run） |
 | `SENTINEL_COUNT` / `REGISTER_COUNT` | 批量数量 | `1` |
 | `SENTINEL_PROXY` / `HTTPS_PROXY` / `ALL_PROXY` | 代理（`host:port` 或 `scheme://[user:pass@]host:port`） | 直连 |
-| `REG_MAIL_API_BASE_URL` | 邮箱取码 API 基地址（必填，`https://`） | 无 → 不能 `--live` |
+| `REG_MAIL_API_BASE_URL` | 邮箱 API 基地址（API 模式必填，`https://`） | 使用清单时可省略 |
 | `REG_MAIL_API_TOKEN` | 邮箱 API bearer token（可选） | 空 → 不发鉴权头 |
-| `REG_MAIL_ALLOW_INSECURE` | `1` 放行回环 `http://`（本地自建 / mock） | `0` |
+| `REG_MAIL_LIST_FILE` | 自定义邮箱清单，每行 `email----code_url`；取码地址支持 HTTP/HTTPS | 无 |
+| `REG_MAIL_ALLOW_INSECURE` | `1` 放行邮箱 API 基地址的回环 `http://`（取码地址无需此开关） | `0` |
 | `SENTINEL_ENABLE_2FA` | 注册后 enroll + activate TOTP | `0` |
 | `OTP_MAX_WAIT` / `OTP_POLL_INTERVAL` | 取码等待上限 / 轮询间隔（秒） | `180` / `3` |
 | `SENTINEL_DB_PATH` | SQLite 路径 | `data/sentinel-rs.db` |
@@ -260,7 +261,7 @@ Content-Type: application/json
 ```
 
 - `email` 必须含 `@`；
-- `code_url` 必须是 `https://`（`REG_MAIL_ALLOW_INSECURE=1` 时也接受回环 `http://`）；
+- `code_url` 支持 `http://` 和 `https://`，自定义邮箱清单也使用同一规则，无需设置开关或主机白名单；
 - 其它状态码按失败处理，响应体里的 `error` 字段会进日志（截断 200 字符）。
 
 **2）取验证码 —— `GET {code_url}`**
@@ -362,7 +363,7 @@ mock 会打印每次 `新建邮箱`，客户端日志里能看到 `[email] 已�
 ```
 
 覆盖：OTP 提取与卡片解析、TOTP 已知向量、SQLite upsert、配置解析、请求构造、dry-run 计划完整性、
-邮箱契约解析（含 `http://` 回环逃生门）。全部离线，不联网。
+邮箱契约解析（含默认支持 HTTP/HTTPS 取码地址，以及邮箱 API 基地址的回环 HTTP 开关）。使用离线数据和本地模拟响应，不访问真实账户接口。
 
 其余对拍 / 探针脚本在 `tools/`（`compare.py`、`so_compare.py`、`token_parity.py`、`tls_probe` 等），
 说明见 `tools/README.md`。

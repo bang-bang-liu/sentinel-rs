@@ -521,7 +521,7 @@ register 选项:
   -n, --count <N> 注册数量（默认取 SENTINEL_COUNT，缺省 1）
   --db <PATH>     SQLite 路径（默认 data/sentinel-rs.db）
   --proxy <URL>   代理，支持 host:port 或 http://user:pass@host:port
-  --mail-list <PATH>  自定义邮箱清单（每行 email----code_url），与邮箱 API 互斥
+  --mail-list <PATH>  自定义邮箱清单（每行 email----code_url，支持 HTTP/HTTPS），与邮箱 API 互斥
   --2fa           注册后 enroll+activate TOTP
   --dry-run       只构造请求计划（默认行为）
   --preflight     只验证 authorize 会话（warmup → signin → authorize init），
@@ -534,7 +534,7 @@ register 选项:
                                               与 REG_MAIL_API_BASE_URL 互斥；领取幂等导入
                                               email_pool，成功 used / 失败 failed，耗尽即停）
   REG_MAIL_API_BASE_URL / REG_MAIL_API_TOKEN  邮箱取码 API（token 可选，见 README）
-  REG_MAIL_ALLOW_INSECURE                     1 放行回环 http://（本地自建 / mock）
+  REG_MAIL_ALLOW_INSECURE                     1 放行邮箱 API 基地址的回环 http://（取码地址无需此开关）
   SENTINEL_COUNT / REGISTER_COUNT            默认数量
   SENTINEL_DB_PATH                           默认数据库路径
   SENTINEL_ENABLE_2FA                        1/true 开启 2FA

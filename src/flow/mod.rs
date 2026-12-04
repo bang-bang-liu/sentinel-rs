@@ -88,7 +88,7 @@ pub struct RegisterConfig {
     /// 自定义邮箱清单路径（`REG_MAIL_LIST_FILE`，每行 `email----code_url`）。
     /// 与 `email_api` **互斥**：设了清单就只从清单领邮箱，不走 mail_api。
     pub mail_list: Option<PathBuf>,
-    /// `REG_MAIL_ALLOW_INSECURE=1`（清单模式解析 code_url 时同样适用：仅放行回环 http）。
+    /// 保留旧配置兼容性；清单取码地址已默认支持 HTTP 和 HTTPS。
     pub mail_allow_insecure: bool,
     pub enable_2fa: bool,
     pub count: usize,

@@ -89,7 +89,9 @@ fn mail_routing_child() {
         let api = EmailApiConfig { base_url: base.clone(), token: String::new(), allow_insecure: true };
         let mail = MailApiClient::new(&mail_http, api);
         assert_eq!(mail.health().await.unwrap()["ok"], true);
-        assert!(mail.fetch_inbox(&format!("{base}/code")).await.unwrap().contains("123456"));
+        let list = format!("a@example.invalid----{base}/code");
+        let entries = sentinel_rs::flow::mail_list::parse_list(&list, false).unwrap();
+        assert!(mail.fetch_inbox(&entries[0].code_url).await.unwrap().contains("123456"));
 
         let registration = Client::build("", cfg.proxy.as_deref(), RetryPolicy::default()).unwrap();
         let response = registration.execute(&RequestSpec::get("registration.routing", "http://registration.invalid/probe"))

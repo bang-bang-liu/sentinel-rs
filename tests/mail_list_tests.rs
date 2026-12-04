@@ -35,8 +35,12 @@ fn parse_list_rejects_bad_lines() {
     assert!(mail_list::parse_list("a@x.com-https://m.test", false).is_err());
     // 邮箱无 @
     assert!(mail_list::parse_list("ax.com----https://m.test", false).is_err());
-    // 非 https（未放行 insecure）
-    assert!(mail_list::parse_list("a@x.com----http://m.test/c", false).is_err());
+    // 仍拒绝非 HTTP/HTTPS 协议。
+    for url in ["ftp://m.test/c", "file:///tmp/code", "data:text/plain,123456", "m.test/c"] {
+        let raw = format!("a@x.com----{url}");
+        assert!(mail_list::parse_list(&raw, false).is_err());
+        assert!(mail_list::parse_list(&raw, true).is_err());
+    }
     // 空 / 只有注释
     assert!(mail_list::parse_list("# 只有注释\n\n", false).is_err());
     // 重复邮箱（两行取码 URL 不同 → 拒绝，避免歧义）
@@ -47,9 +51,21 @@ fn parse_list_rejects_bad_lines() {
 }
 
 #[test]
-fn parse_list_allows_loopback_http_only_when_insecure() {
-    assert!(mail_list::parse_list("a@x.com----http://127.0.0.1:8080/c", true).is_ok());
-    assert!(mail_list::parse_list("a@x.com----http://127.0.0.1:8080/c", false).is_err());
+fn parse_list_accepts_http_and_https_without_opt_in() {
+    for url in [
+        "https://mail.example.invalid/code?id=a%40example.invalid",
+        "http://mail.example.invalid/code?id=a%40example.invalid",
+        "http://192.0.2.10:28017/api/plus/v4/getcode?id=a@example.invalid",
+        "http://127.0.0.1:8080/c",
+        "http://[::1]:8080/c",
+    ] {
+        for allow_insecure in [false, true] {
+            let raw = format!("a@example.invalid----{url}");
+            let entries = mail_list::parse_list(&raw, allow_insecure).unwrap();
+            assert_eq!(entries.len(), 1);
+            assert_eq!(entries[0].code_url, url);
+        }
+    }
 }
 
 #[test]
@@ -140,13 +156,13 @@ fn claim_entry_imports_list_and_remaining_tracks_available() {
     let list = dir.join("mail-list.txt");
     std::fs::write(
         &list,
-        "# 注释\na@x.com----https://m.test/1\nb@x.com----https://m.test/2\n",
+        "# 注释\na@x.com----http://m.test/1\nb@x.com----https://m.test/2\n",
     )
     .unwrap();
     let db = dir.join("test.db");
     let first = mail_list::claim_entry(&db, &list, false).unwrap();
     assert_eq!(first.email, "a@x.com");
-    assert_eq!(first.code_url, "https://m.test/1");
+    assert_eq!(first.code_url, "http://m.test/1");
     assert_eq!(mail_list::remaining(&db).unwrap(), 1);
     let second = mail_list::claim_entry(&db, &list, false).unwrap();
     assert_eq!(second.email, "b@x.com");

@@ -49,7 +49,7 @@ pub fn parse_list(raw: &str, allow_insecure: bool) -> Result<Vec<MailListEntry>>
         if !entry.email.contains('@') || entry.email.chars().any(char::is_whitespace) {
             return Err(bad(format!("邮箱非法: {:?}", entry.email)));
         }
-        // 与 mail_api 返回的 code_url 同一校验标准：https（或放行后的回环 http）。
+        // 与 mail_api 返回的 code_url 同一校验标准：HTTP 或 HTTPS，无需额外开关。
         email::check_fetchable_url("code_url", &entry.code_url, allow_insecure)
             .map_err(|e| bad(format!("{e:#}")))?;
         out.push(entry);

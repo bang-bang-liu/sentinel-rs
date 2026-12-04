@@ -355,16 +355,25 @@ fn email_parses_mailbox_and_error_responses() {
     let msg = format!("{err:#}");
     assert!(msg.contains("HTTP 401") && msg.contains("unauthorized"), "{msg}");
 
-    // 非 https 的取码页地址默认拒绝
+    // 公网 HTTP 取码地址默认接受，无需开启 insecure。
+    let public = email::parse_mailbox_response(
+        201,
+        r#"{"email":"a@example.invalid","code_url":"http://mail.example.invalid:8080/c/abc"}"#,
+        false,
+    )
+    .unwrap();
+    assert_eq!(public.code_url, "http://mail.example.invalid:8080/c/abc");
+
+    // 其它协议仍然拒绝。
     let err = email::parse_mailbox_response(
         201,
-        r#"{"email":"a@example.invalid","code_url":"http://insecure/c/abc"}"#,
+        r#"{"email":"a@example.invalid","code_url":"file:///tmp/code"}"#,
         false,
     )
     .unwrap_err();
-    assert!(format!("{err:#}").contains("https"), "{err:#}");
+    assert!(format!("{err:#}").contains("http:// 或 https://"), "{err:#}");
 
-    // 逃生门下的回环 http 取码页可以解析（本地 mock）
+    // 兼容原有回环 HTTP 取码页（本地 mock）。
     let local = email::parse_mailbox_response(
         201,
         r#"{"email":"a@example.invalid","code_url":"http://127.0.0.1:8899/inbox/abc"}"#,

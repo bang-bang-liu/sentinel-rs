@@ -3,7 +3,8 @@
 //! ### 环境变量
 //! * `REG_MAIL_API_BASE_URL`（必填）—— 邮箱服务基地址，必须 `https://`。
 //!   本地自建 / mock 服务可用 `http://127.0.0.1:PORT/...`，但必须同时显式设置
-//!   `REG_MAIL_ALLOW_INSECURE=1`（回环地址才放行，别的 `http://` 一律拒绝）。
+//!   `REG_MAIL_ALLOW_INSECURE=1`（API 基地址仅放行回环 HTTP）。
+//! * 邮箱取码地址 `code_url` 默认支持 `http://` 和 `https://`，无需额外开关。
 //! * `REG_MAIL_API_TOKEN`（可选）—— 非空时作为 `Authorization: Bearer <token>` 发送。
 //!
 //! ### 契约
@@ -119,7 +120,7 @@ fn is_truthy(raw: Option<&str>) -> bool {
     )
 }
 
-/// `REG_MAIL_ALLOW_INSECURE=1` 真值判断（清单模式解析也要用，暴露给同层模块）。
+/// `REG_MAIL_ALLOW_INSECURE=1` 真值判断（邮箱 API 基地址的回环 HTTP 开关）。
 pub fn allow_insecure_from_lookup(lookup: &dyn Fn(&str) -> Option<String>) -> bool {
     is_truthy(lookup(ENV_ALLOW_INSECURE).as_deref())
 }
@@ -179,16 +180,13 @@ impl Mailbox {
     }
 }
 
-/// 取码页地址必须可安全抓取：`https://`，或在 `REG_MAIL_ALLOW_INSECURE=1`
-/// 下才放行的回环 `http://`。清单模式解析 `account----url` 时复用同一标准。
-pub fn check_fetchable_url(field: &str, url: &str, allow_insecure: bool) -> Result<()> {
-    if url.starts_with("https://") {
+/// 取码页支持 `http://` 和 `https://`，清单与邮箱 API 返回的 `code_url` 使用同一标准。
+/// 保留 `allow_insecure` 参数以兼容调用方；取码地址不再需要此开关。
+pub fn check_fetchable_url(field: &str, url: &str, _allow_insecure: bool) -> Result<()> {
+    if url.starts_with("https://") || url.starts_with("http://") {
         return Ok(());
     }
-    if url.starts_with("http://") && allow_insecure && is_loopback_url(url) {
-        return Ok(());
-    }
-    bail!("邮箱 API 返回的 {field} 不是 https（且未放行回环 http）: {url:?}")
+    bail!("邮箱 API 返回的 {field} 必须使用 http:// 或 https://: {url:?}")
 }
 
 /// 解析 `POST /mailboxes` 的响应（201）。
